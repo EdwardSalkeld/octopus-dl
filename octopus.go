@@ -141,22 +141,36 @@ func OctopusBackfillTask(db *gorm.DB, periodFrom, periodTo time.Time, usageType 
 		runTypes = []string{"electricity", "gas"}
 	}
 
+	// The fuels are served by separate endpoints that can fail separately, so
+	// one fuel failing must not stop the other from being downloaded.
+	var failures []error
 	for _, currentType := range runTypes {
-		baseURL, err := octopusBaseURL(currentType)
-		if err != nil {
-			return err
+		if err := backfillUsageType(db, periodFrom.UTC(), periodTo.UTC(), currentType); err != nil {
+			if len(runTypes) > 1 {
+				err = fmt.Errorf("%s: %w", currentType, err)
+			}
+			failures = append(failures, err)
+		}
+	}
+
+	return errors.Join(failures...)
+}
+
+func backfillUsageType(db *gorm.DB, periodFrom, periodTo time.Time, usageType string) error {
+	baseURL, err := octopusBaseURL(usageType)
+	if err != nil {
+		return err
+	}
+
+	for windowStart := periodFrom; windowStart.Before(periodTo); windowStart = windowStart.Add(octopusChunkSize) {
+		windowEnd := windowStart.Add(octopusChunkSize)
+		if windowEnd.After(periodTo) {
+			windowEnd = periodTo
 		}
 
-		for windowStart := periodFrom.UTC(); windowStart.Before(periodTo.UTC()); windowStart = windowStart.Add(octopusChunkSize) {
-			windowEnd := windowStart.Add(octopusChunkSize)
-			if windowEnd.After(periodTo.UTC()) {
-				windowEnd = periodTo.UTC()
-			}
-
-			fmt.Printf("Backfilling %s data from %s to %s\n", currentType, windowStart.Format(time.RFC3339), windowEnd.Format(time.RFC3339))
-			if err := downloadAndStoreUsage(db, buildOctopusURLForWindow(baseURL, windowStart, windowEnd), currentType); err != nil {
-				return err
-			}
+		fmt.Printf("Backfilling %s data from %s to %s\n", usageType, windowStart.Format(time.RFC3339), windowEnd.Format(time.RFC3339))
+		if err := downloadAndStoreUsage(db, buildOctopusURLForWindow(baseURL, windowStart, windowEnd), usageType); err != nil {
+			return err
 		}
 	}
 
