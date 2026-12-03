@@ -25,6 +25,8 @@ const (
 	// Revisit older dates because readings can appear after the first daily pull.
 	// Requests stay chunked; widening a single unpaginated request loses data.
 	octopusReconcileDays = 14
+	// A full page of readings is well under 100KB.
+	octopusMaxBodyBytes = 4 << 20
 	// The API key is sent to this host. Octopus moved its REST API here from
 	// api.octopus.energy, which now answers 410 DOMAIN_MIGRATED.
 	octopusAPIHost = "https://api.oegb-kraken.energy"
@@ -242,7 +244,13 @@ func requestOctopus(client *http.Client, req *http.Request) (*octopusHTTPRespons
 	}
 	defer resp.Body.Close()
 
-	body, readErr := io.ReadAll(resp.Body)
+	// Read one byte past the limit so an oversized body can be told apart
+	// from one that is exactly at it.
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, octopusMaxBodyBytes+1))
+	tooLarge := len(body) > octopusMaxBodyBytes
+	if tooLarge {
+		body = body[:octopusMaxBodyBytes]
+	}
 	response := &octopusHTTPResponse{
 		statusCode: resp.StatusCode,
 		body:       body,
@@ -250,6 +258,9 @@ func requestOctopus(client *http.Client, req *http.Request) (*octopusHTTPRespons
 	}
 	if readErr != nil {
 		return response, fmt.Errorf("reading response body: %w", readErr)
+	}
+	if tooLarge {
+		return response, fmt.Errorf("response body exceeds %d bytes (status code %d)", octopusMaxBodyBytes, resp.StatusCode)
 	}
 
 	if resp.StatusCode != http.StatusOK {

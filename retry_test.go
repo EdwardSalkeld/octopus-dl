@@ -220,3 +220,36 @@ func TestRetryAfterIsHonouredAndCapped(t *testing.T) {
 		})
 	}
 }
+
+func TestOversizedBodyIsAnErrorAndNotStored(t *testing.T) {
+	db := reconciliationDB(t)
+	stubOctopusSleep(t)
+	oversized := `{"results":[],"padding":"` + strings.Repeat("x", octopusMaxBodyBytes) + `"}`
+	requests, closed := scriptOctopus(t, scriptedReply{status: 200, body: oversized})
+
+	err := downloadAndStoreUsage(db, testConsumptionURL, "electricity")
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("got %v, want an over-limit error", err)
+	}
+	if *requests != 1 || *closed != 1 {
+		t.Fatalf("made %d requests and closed %d bodies, want 1 of each", *requests, *closed)
+	}
+	var audit OctopusAPIResponse
+	if err := db.First(&audit).Error; err != nil {
+		t.Fatal(err)
+	}
+	if audit.StatusCode != 200 || len(audit.Body) != octopusMaxBodyBytes {
+		t.Fatalf("audited status %d with %d body bytes, want the body cut at the limit", audit.StatusCode, len(audit.Body))
+	}
+}
+
+func TestBodyAtTheLimitIsAccepted(t *testing.T) {
+	db := reconciliationDB(t)
+	prefix, suffix := `{"results":[],"padding":"`, `"}`
+	body := prefix + strings.Repeat("x", octopusMaxBodyBytes-len(prefix)-len(suffix)) + suffix
+	scriptOctopus(t, scriptedReply{status: 200, body: body})
+
+	if err := downloadAndStoreUsage(db, testConsumptionURL, "electricity"); err != nil {
+		t.Fatalf("body of exactly the limit was rejected: %v", err)
+	}
+}
