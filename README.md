@@ -8,42 +8,45 @@ This was lifted out of the `scheduler` service so it can be run as a plain
 cron-style one-shot job (e.g. a systemd timer on NixOS) instead of a long-lived
 container.
 
+## Configuration
+
+Configure via a `.env` file in the working directory (see `.env.example`) or
+the process environment. A missing `.env` file is not an error.
+
+| Variable          | Required | Description                                | Default     |
+| ----------------- | -------- | ------------------------------------------ | ----------- |
+| `DB_HOST`         | no       | PostgreSQL host (or unix socket directory) | `localhost` |
+| `DB_PORT`         | no       | PostgreSQL port                            | `5432`      |
+| `DB_USER`         | yes      | PostgreSQL user                            |             |
+| `DB_PASSWORD`     | no       | PostgreSQL password (omit for peer auth)   |             |
+| `DB_NAME`         | yes      | PostgreSQL database                        |             |
+| `DB_SSLMODE`      | no       | PostgreSQL SSL mode                        | `disable`   |
+| `OCTOPUS_API_KEY` | yes      | Octopus Energy API key                     |             |
+
+The meter point numbers (MPAN and MPRN) and meter serial numbers are not
+configurable. They are compiled in, as part of the URLs returned by
+`electricityBaseURL` and `gasBaseURL` in `octopus.go`. To use this for another
+household, edit those two functions and rebuild.
+
 ## Usage
-
-Configure via a `.env` file (see `.env.example`) or the process environment:
-
-| Variable          | Description                                  | Default     |
-| ----------------- | -------------------------------------------- | ----------- |
-| `DB_HOST`         | PostgreSQL host (or unix socket directory)   | `localhost` |
-| `DB_PORT`         | PostgreSQL port                              | `5432`      |
-| `DB_USER`         | PostgreSQL user                              |             |
-| `DB_PASSWORD`     | PostgreSQL password (omit for peer auth)     |             |
-| `DB_NAME`         | PostgreSQL database                          |             |
-| `DB_SSLMODE`      | PostgreSQL SSL mode                          | `disable`   |
-| `OCTOPUS_API_KEY` | Octopus Energy API key                       |             |
 
 ### Daily download (default)
 
-With no arguments, it re-fetches the preceding 14 UTC calendar days of electricity
-and gas consumption, ending at today's UTC midnight, and upserts them into
-the `usages` table:
+With no arguments, it fetches the 14 UTC calendar days ending at today's UTC
+midnight, for electricity and then gas, and upserts the readings into the
+`usages` table:
 
 ```sh
 ./octopus-dl
 ```
 
-Readings may arrive several days after the initial pull. A rolling reconciliation
-window picks them up on a later daily run instead of leaving permanent gaps once
-a date falls outside the former 48-hour window. Existing rows are updated if
-Octopus corrects consumption; empty responses never delete stored readings.
+The range is fetched in 48-hour chunks: seven requests per fuel, 14 per run.
+Each run covers 14 days rather than one because Octopus can publish or correct
+readings several days late. A row that already exists is updated with the
+latest consumption, and an empty response never deletes stored readings.
 
-The 14-day range uses the existing sequential 48-hour requests: seven per fuel,
-14 total per daily run. It is not one large request that would exceed the API's
-usual first-page limit. Response auditing, per-request timeouts/retries and the
-shared advisory lock also apply to reconciliation. A failed chunk stops the run;
-the next run retries the overlapping date range. This does not promise that
-Octopus has already published every interval. Gaps or corrections older than
-14 days still require an explicit historical backfill.
+A failed chunk stops that run, and the next run retries the same dates. Gaps
+or corrections older than 14 days need a backfill.
 
 ### Backfill
 
@@ -58,29 +61,60 @@ timestamps:
 
 ### Manual trigger endpoint
 
-Pass `-listen-addr` to keep the downloader running as a small HTTP service.
-`POST /run` with an empty body performs one normal daily download and returns
-only after both meter requests have finished. To re-fetch a historical window,
-send JSON with RFC3339 UTC bounds and an optional usage type (default `both`):
+Pass `-listen-addr` to keep the downloader running as a small HTTP service
+instead of exiting after one run:
 
 ```sh
-curl --fail-with-body -X POST http://localhost:8790/run \
+./octopus-dl -listen-addr 127.0.0.1:8790
+```
+
+`-listen-addr` cannot be combined with `-backfill-from` or `-backfill-to`.
+
+`POST /run` with an empty body or `{}` performs the full daily download and
+responds only when it has finished. That is 14 upstream requests, so give the
+client a long timeout. To re-fetch a historical window instead, send JSON with
+RFC3339 UTC bounds and an optional usage type (default `both`):
+
+```sh
+curl --fail-with-body --max-time 600 -X POST http://127.0.0.1:8790/run \
   -H 'Content-Type: application/json' \
   --data '{"period_from":"2026-08-24T00:00:00Z","period_to":"2026-08-31T00:00:00Z","usage_type":"gas"}'
 ```
 
-`usage_type` accepts `electricity`, `gas`, or `both`. The request is rejected
-with `400 Bad Request` unless both period bounds are supplied, valid, and
-ordered. Concurrent requests return `409 Conflict`, so a manual trigger cannot
-overlap another manual trigger. `GET /healthz` returns `204 No Content`.
+`usage_type` accepts `electricity`, `gas`, or `both`.
 
-The endpoint has no built-in authentication and must be bound to loopback or
-protected by a reverse proxy. The NixOS deployment exposes it only to the
-Magpie worker over the tailnet.
+| Status | Meaning |
+| ------ | ------- |
+| `200`  | The run finished. The body is `{"status":"completed"}`. |
+| `400`  | Invalid JSON, an unknown field, a missing or invalid bound, `period_from` not before `period_to`, or an unrecognised `usage_type`. |
+| `409`  | Another run is in progress, in this process or in any other process holding the lock (see [Behaviour](#behaviour)). |
+| `502`  | The download or a database write failed. The details are only in the service log. |
+
+`GET /healthz` returns `204 No Content`.
+
+The endpoint has no built-in authentication. Bind it to loopback, or put it
+behind a reverse proxy or on a private network that only trusted clients can
+reach.
+
+## Behaviour
+
+- **One run at a time.** Every run takes the PostgreSQL advisory lock with key
+  `4291410001` for its duration. One-shot runs (daily or backfill) and endpoint
+  runs share the lock, so they cannot overlap each other. A one-shot run that
+  finds the lock taken exits non-zero with an "already running" error; an
+  endpoint request gets `409`.
+- **Exit status.** A one-shot run exits `0` on success and `1` if the run fails
+  for any reason.
+- **Timeouts and retries.** An API request is attempted up to three times, and
+  each attempt times out after 30 seconds.
+- **Audit trail.** Every API request writes one row to `octopus_api_responses`
+  with the URL, status code and full response body. A request that never got a
+  response is recorded too, with `status_code` 0 and `transport_error` set.
 
 ## Database
 
-The `usages` table is expected to already exist:
+Both tables must already exist. The program does not create or migrate them,
+and without `octopus_api_responses` the first API request of a run fails.
 
 ```sql
 CREATE TABLE IF NOT EXISTS usages (
@@ -90,18 +124,72 @@ CREATE TABLE IF NOT EXISTS usages (
   usage_type text NOT NULL,
   PRIMARY KEY (interval_start, usage_type)
 );
+
+CREATE TABLE IF NOT EXISTS octopus_api_responses (
+  id bigserial PRIMARY KEY,
+  requested_at timestamptz NOT NULL,
+  usage_type text NOT NULL,
+  request_url text NOT NULL,
+  status_code integer NOT NULL, -- 0 when no HTTP response was received
+  body text NOT NULL,
+  body_sha256 text NOT NULL,
+  transport_error text
+);
 ```
+
+`octopus_api_responses` gets one row per API request, holding the full response
+body: 14 rows per daily run. Nothing prunes it, so delete old rows yourself if
+its size matters.
+
+The database role needs:
+
+```sql
+GRANT SELECT, INSERT, UPDATE ON usages TO octopus_writer;
+GRANT SELECT, INSERT ON octopus_api_responses TO octopus_writer;
+GRANT USAGE ON SEQUENCE octopus_api_responses_id_seq TO octopus_writer;
+```
+
+`SELECT` is needed because the upsert reads the incoming row in its
+`ON CONFLICT ... DO UPDATE` clause and the audit insert uses `RETURNING id`.
 
 ## Build and test
 
 ```sh
 go test ./...
-go build -o octopus-dl .
+CGO_ENABLED=0 go build -o octopus-dl .
 ```
+
+The required Go version is the `go` directive in `go.mod`. The tests use an
+in-memory SQLite database, so they need cgo and a C compiler but no PostgreSQL
+server. The binary itself does not need cgo and builds with `CGO_ENABLED=0`.
 
 ## Docker
 
 ```sh
 docker build -t octopus-dl .
 docker run --rm --env-file .env octopus-dl
+```
+
+The image sets `CMD`, not `ENTRYPOINT`, so passing flags means giving the whole
+command:
+
+```sh
+docker run --rm --env-file .env octopus-dl \
+  /app/octopus-dl -backfill-from 2026-04-10T00:00:00Z -backfill-to 2026-04-20T00:00:00Z
+```
+
+To run the manual trigger endpoint, listen on all interfaces inside the
+container and publish the port on the host's loopback address. The host-side
+publish address is what limits who can reach it:
+
+```sh
+docker run --rm --env-file .env -p 127.0.0.1:8790:8790 octopus-dl \
+  /app/octopus-dl -listen-addr :8790
+```
+
+A plain `docker build` skips the test stage. To run the tests with the image's
+toolchain:
+
+```sh
+docker build --target test .
 ```
