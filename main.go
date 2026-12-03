@@ -28,12 +28,81 @@ type manualBackfillRequest struct {
 	UsageType  string `json:"usage_type"`
 }
 
+type backfillRequest struct {
+	PeriodFrom time.Time
+	PeriodTo   time.Time
+	UsageType  string
+}
+
+// backfillFieldNames lets the one validator name the offending input the way
+// its caller spelled it: a JSON field or a command-line flag.
+type backfillFieldNames struct {
+	from, to, usageType string
+}
+
+var (
+	jsonBackfillFields = backfillFieldNames{from: "period_from", to: "period_to", usageType: "usage_type"}
+	flagBackfillFields = backfillFieldNames{from: "-backfill-from", to: "-backfill-to", usageType: "-backfill-type"}
+)
+
+type cliConfig struct {
+	listenAddr string
+	backfill   *backfillRequest
+}
+
+// parseFlags reads and validates the command line without touching the
+// environment or the database, so a mistake is reported before anything is
+// connected. Usage text for -h is written to usage.
+func parseFlags(args []string, usage io.Writer) (cliConfig, error) {
+	flags := flag.NewFlagSet("octopus-dl", flag.ContinueOnError)
+	// The caller reports errors; only -h should print the usage text.
+	flags.SetOutput(io.Discard)
+	backfillFrom := flags.String("backfill-from", "", "RFC3339 `timestamp` to start an Octopus backfill from, e.g. 2026-04-10T00:00:00Z. Requires -backfill-to.")
+	backfillTo := flags.String("backfill-to", "", "RFC3339 `timestamp` to end an Octopus backfill at, e.g. 2026-04-12T00:00:00Z. Requires -backfill-from.")
+	backfillType := flags.String("backfill-type", "both", "Octopus usage `type` to backfill: electricity, gas, or both. Requires both -backfill-from and -backfill-to.")
+	listenAddr := flags.String("listen-addr", "", "Serve a manual-run HTTP endpoint at this `address` instead of running once. The endpoint is unauthenticated, so bind it to loopback, e.g. 127.0.0.1:8790. Cannot be combined with the backfill flags.")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			flags.SetOutput(usage)
+			flags.Usage()
+		}
+		return cliConfig{}, err
+	}
+
+	// -backfill-type has a default, so only Visit can tell whether it was given.
+	backfillTypeSet := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "backfill-type" {
+			backfillTypeSet = true
+		}
+	})
+	boundsGiven := *backfillFrom != "" || *backfillTo != ""
+
+	config := cliConfig{listenAddr: *listenAddr}
+	switch {
+	case config.listenAddr != "" && (boundsGiven || backfillTypeSet):
+		return cliConfig{}, errors.New("-listen-addr cannot be combined with -backfill-from, -backfill-to or -backfill-type")
+	case boundsGiven:
+		backfill, err := parseBackfillRequest(*backfillFrom, *backfillTo, *backfillType, flagBackfillFields)
+		if err != nil {
+			return cliConfig{}, err
+		}
+		config.backfill = backfill
+	case backfillTypeSet:
+		return cliConfig{}, errors.New("-backfill-type requires both -backfill-from and -backfill-to")
+	}
+	return config, nil
+}
+
 func main() {
-	backfillFrom := flag.String("backfill-from", "", "UTC start timestamp for Octopus backfill, e.g. 2026-04-10T00:00:00Z.")
-	backfillTo := flag.String("backfill-to", "", "UTC end timestamp for Octopus backfill, e.g. 2026-04-12T00:00:00Z.")
-	backfillType := flag.String("backfill-type", "both", "Octopus usage type to backfill: electricity, gas, or both.")
-	listenAddr := flag.String("listen-addr", "", "serve a manual-run HTTP endpoint at this address")
-	flag.Parse()
+	config, err := parseFlags(os.Args[1:], os.Stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "octopus-dl: %v\nRun with -h for usage.\n", err)
+		os.Exit(2)
+	}
 
 	// .env is optional: the systemd unit supplies configuration via the
 	// environment, so a missing file is not fatal.
@@ -42,23 +111,20 @@ func main() {
 	}
 
 	db := initDB()
-	if *listenAddr != "" {
-		if *backfillFrom != "" || *backfillTo != "" {
-			log.Fatal("-listen-addr cannot be combined with backfill options")
-		}
-		log.Fatal(serveManualRunEndpoint(*listenAddr, func(backfill *manualBackfillRequest) error {
+	if config.listenAddr != "" {
+		log.Fatal(serveManualRunEndpoint(config.listenAddr, func(backfill *backfillRequest) error {
 			return withDownloadLock(db, func(lockedDB *gorm.DB) error {
 				if backfill == nil {
 					return runDailyDownload(lockedDB)
 				}
-				return runBackfill(lockedDB, backfill.PeriodFrom, backfill.PeriodTo, backfill.UsageType)
+				return runBackfill(lockedDB, *backfill)
 			})
 		}))
 	}
 
-	if *backfillFrom != "" || *backfillTo != "" {
+	if config.backfill != nil {
 		if err := withDownloadLock(db, func(lockedDB *gorm.DB) error {
-			return runBackfill(lockedDB, *backfillFrom, *backfillTo, *backfillType)
+			return runBackfill(lockedDB, *config.backfill)
 		}); err != nil {
 			log.Fatal(err)
 		}
@@ -102,17 +168,25 @@ func runDailyDownload(db *gorm.DB) error {
 	return nil
 }
 
-func serveManualRunEndpoint(listenAddr string, run func(*manualBackfillRequest) error) error {
-	server := &http.Server{
-		Addr:              listenAddr,
-		Handler:           manualRunHandler(run),
-		ReadHeaderTimeout: 5 * time.Second,
-	}
+func serveManualRunEndpoint(listenAddr string, run func(*backfillRequest) error) error {
+	server := newManualRunServer(listenAddr, run)
 	log.Printf("Serving manual Octopus download endpoint on %s", listenAddr)
 	return server.ListenAndServe()
 }
 
-func manualRunHandler(run func(*manualBackfillRequest) error) http.Handler {
+func newManualRunServer(listenAddr string, run func(*backfillRequest) error) *http.Server {
+	return &http.Server{
+		Addr:              listenAddr,
+		Handler:           manualRunHandler(run),
+		ReadHeaderTimeout: 5 * time.Second,
+		// Bounds a client that trickles its request body. There is
+		// deliberately no WriteTimeout: a run is synchronous and can take far
+		// longer than any sensible write deadline.
+		ReadTimeout: 15 * time.Second,
+	}
+}
+
+func manualRunHandler(run func(*backfillRequest) error) http.Handler {
 	var running atomic.Bool
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -121,7 +195,12 @@ func manualRunHandler(run func(*manualBackfillRequest) error) http.Handler {
 	mux.HandleFunc("POST /run", func(w http.ResponseWriter, r *http.Request) {
 		backfill, err := decodeManualBackfillRequest(w, r)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			status := http.StatusBadRequest
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			http.Error(w, err.Error(), status)
 			return
 		}
 
@@ -148,7 +227,7 @@ func manualRunHandler(run func(*manualBackfillRequest) error) http.Handler {
 	return mux
 }
 
-func decodeManualBackfillRequest(w http.ResponseWriter, r *http.Request) (*manualBackfillRequest, error) {
+func decodeManualBackfillRequest(w http.ResponseWriter, r *http.Request) (*backfillRequest, error) {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10))
 	decoder.DisallowUnknownFields()
 	var request manualBackfillRequest
@@ -159,55 +238,49 @@ func decodeManualBackfillRequest(w http.ResponseWriter, r *http.Request) (*manua
 		return nil, fmt.Errorf("invalid JSON request: %w", err)
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return nil, fmt.Errorf("invalid JSON request: %w", err)
+		}
 		return nil, errors.New("invalid JSON request: body must contain one object")
 	}
 
 	if request.PeriodFrom == "" && request.PeriodTo == "" && request.UsageType == "" {
 		return nil, nil
 	}
-	if request.PeriodFrom == "" || request.PeriodTo == "" {
-		return nil, errors.New("period_from and period_to must both be provided")
-	}
-
-	periodFrom, err := time.Parse(time.RFC3339, request.PeriodFrom)
-	if err != nil {
-		return nil, fmt.Errorf("invalid period_from: %w", err)
-	}
-	periodTo, err := time.Parse(time.RFC3339, request.PeriodTo)
-	if err != nil {
-		return nil, fmt.Errorf("invalid period_to: %w", err)
-	}
-	if !periodFrom.Before(periodTo) {
-		return nil, errors.New("period_from must be before period_to")
-	}
-
-	request.UsageType = strings.ToLower(request.UsageType)
-	if request.UsageType == "" {
-		request.UsageType = "both"
-	}
-	if request.UsageType != "electricity" && request.UsageType != "gas" && request.UsageType != "both" {
-		return nil, errors.New("usage_type must be electricity, gas, or both")
-	}
-	return &request, nil
+	return parseBackfillRequest(request.PeriodFrom, request.PeriodTo, request.UsageType, jsonBackfillFields)
 }
 
-func runBackfill(db *gorm.DB, backfillFrom, backfillTo, backfillType string) error {
-	if backfillFrom == "" || backfillTo == "" {
-		return errors.New("both -backfill-from and -backfill-to must be provided")
+func parseBackfillRequest(from, to, usageType string, names backfillFieldNames) (*backfillRequest, error) {
+	if from == "" || to == "" {
+		return nil, fmt.Errorf("%s and %s must both be provided", names.from, names.to)
 	}
 
-	periodFrom, err := time.Parse(time.RFC3339, backfillFrom)
+	periodFrom, err := time.Parse(time.RFC3339, from)
 	if err != nil {
-		return fmt.Errorf("invalid -backfill-from value: %w", err)
+		return nil, fmt.Errorf("invalid %s: %w", names.from, err)
 	}
-	periodTo, err := time.Parse(time.RFC3339, backfillTo)
+	periodTo, err := time.Parse(time.RFC3339, to)
 	if err != nil {
-		return fmt.Errorf("invalid -backfill-to value: %w", err)
+		return nil, fmt.Errorf("invalid %s: %w", names.to, err)
+	}
+	if !periodFrom.Before(periodTo) {
+		return nil, fmt.Errorf("%s must be before %s", names.from, names.to)
 	}
 
-	usageType := strings.ToLower(backfillType)
-	fmt.Printf("Running Octopus backfill for %s from %s to %s\n", usageType, periodFrom.Format(time.RFC3339), periodTo.Format(time.RFC3339))
-	if err := OctopusBackfillTask(db, periodFrom, periodTo, usageType); err != nil {
+	usageType = strings.ToLower(usageType)
+	if usageType == "" {
+		usageType = "both"
+	}
+	if usageType != "electricity" && usageType != "gas" && usageType != "both" {
+		return nil, fmt.Errorf("%s must be electricity, gas, or both", names.usageType)
+	}
+	return &backfillRequest{PeriodFrom: periodFrom, PeriodTo: periodTo, UsageType: usageType}, nil
+}
+
+func runBackfill(db *gorm.DB, backfill backfillRequest) error {
+	fmt.Printf("Running Octopus backfill for %s from %s to %s\n", backfill.UsageType, backfill.PeriodFrom.Format(time.RFC3339), backfill.PeriodTo.Format(time.RFC3339))
+	if err := OctopusBackfillTask(db, backfill.PeriodFrom, backfill.PeriodTo, backfill.UsageType); err != nil {
 		return fmt.Errorf("Octopus backfill failed: %w", err)
 	}
 	return nil
@@ -223,24 +296,40 @@ func initDB() *gorm.DB {
 }
 
 func postgresDSN() string {
-	parts := []string{
-		"host=" + envDefault("DB_HOST", "localhost"),
-		"port=" + envDefault("DB_PORT", "5432"),
-		"user=" + os.Getenv("DB_USER"),
-		"dbname=" + os.Getenv("DB_NAME"),
-		"sslmode=" + envDefault("DB_SSLMODE", "disable"),
-		"TimeZone=UTC",
+	settings := []struct{ key, value string }{
+		{"host", envDefault("DB_HOST", "localhost")},
+		{"port", envDefault("DB_PORT", "5432")},
+		{"user", os.Getenv("DB_USER")},
+		{"dbname", os.Getenv("DB_NAME")},
+		{"sslmode", envDefault("DB_SSLMODE", "disable")},
+		{"password", os.Getenv("DB_PASSWORD")},
 	}
 
-	// Only include the password when set. An empty "password=" in a
-	// keyword/value DSN makes the parser consume the following key (dbname)
-	// as the password value, leaving the database name unset. Peer auth over
-	// the local socket supplies no password.
-	if password := os.Getenv("DB_PASSWORD"); password != "" {
-		parts = append(parts, "password="+password)
+	// Leave out any key with no value so the driver applies its usual
+	// default: the OS user for user, the user name for dbname, and no
+	// password, which is what peer auth over the local socket needs. Every
+	// value that is included is quoted, so a space or quote in it cannot end
+	// the value early and be read as further settings.
+	//
+	// TimeZone is the exception. GORM's Postgres driver reads it from the raw
+	// DSN with a regexp that knows nothing of quoting, so it must stay
+	// unquoted, and it goes first so that text in a configured value cannot
+	// be matched ahead of it.
+	parts := []string{"TimeZone=UTC"}
+	for _, setting := range settings {
+		if setting.value == "" {
+			continue
+		}
+		parts = append(parts, setting.key+"="+quoteDSNValue(setting.value))
 	}
 
 	return strings.Join(parts, " ")
+}
+
+var dsnValueEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+
+func quoteDSNValue(value string) string {
+	return "'" + dsnValueEscaper.Replace(value) + "'"
 }
 
 func envDefault(key, fallback string) string {
