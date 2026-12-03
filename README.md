@@ -70,7 +70,7 @@ instead of exiting after one run:
 ./octopus-dl -listen-addr 127.0.0.1:8790
 ```
 
-`-listen-addr` cannot be combined with `-backfill-from` or `-backfill-to`.
+`-listen-addr` cannot be combined with any of the backfill flags.
 
 `POST /run` with an empty body or `{}` performs the full daily download and
 responds only when it has finished. That is 14 upstream requests, so give the
@@ -90,6 +90,7 @@ curl --fail-with-body --max-time 600 -X POST http://127.0.0.1:8790/run \
 | `200`  | The run finished. The body is `{"status":"completed"}`. |
 | `400`  | Invalid JSON, an unknown field, a missing or invalid bound, `period_from` not before `period_to`, or an unrecognised `usage_type`. |
 | `409`  | Another run is in progress, in this process or in any other process holding the lock (see [Behaviour](#behaviour)). |
+| `413`  | The request body is larger than 8KiB. |
 | `502`  | The download or a database write failed. The details are only in the service log. |
 
 `GET /healthz` returns `204 No Content`.
@@ -105,8 +106,8 @@ reach.
   runs share the lock, so they cannot overlap each other. A one-shot run that
   finds the lock taken exits non-zero with an "already running" error; an
   endpoint request gets `409`.
-- **Exit status.** A one-shot run exits `0` on success and `1` if the run fails
-  for any reason.
+- **Exit status.** A one-shot run exits `0` on success and `1` if the run
+  fails. Invalid flags exit `2` before anything is loaded or connected.
 - **Timeouts and retries.** An API request is attempted up to three times, and
   each attempt times out after 30 seconds. Transport errors, `429` and `5xx`
   responses are retried; any other non-200 status fails the chunk at once.
