@@ -267,7 +267,7 @@ func electricityBaseURL() string {
 }
 
 func gasBaseURL() string {
-	return "https://api.octopus.energy/v1/gas-meter-points/1821376409/meters/E6E17082422543/consumption/"
+	return "https://api.oegb-kraken.energy/v1/gas-meter-points/1821376409/meters/E6E17082422543/consumption/"
 }
 
 func octopusBaseURL(usageType string) (string, error) {
