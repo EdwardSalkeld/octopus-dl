@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 const (
 	octopusRequestTimeout = 30 * time.Second
 	octopusMaxRetries     = 3
+	octopusMaxRetryAfter  = 30 * time.Second
 	octopusChunkSize      = 48 * time.Hour
 	// Revisit older dates because readings can appear after the first daily pull.
 	// Requests stay chunked; widening a single unpaginated request loses data.
@@ -61,7 +63,11 @@ type OctopusAPIResponse struct {
 type octopusHTTPResponse struct {
 	statusCode int
 	body       []byte
+	retryAfter string
 }
+
+// Replaced in tests so that retries do not really wait.
+var octopusSleep = time.Sleep
 
 var errOctopusAPIKeyMissing = errors.New("OCTOPUS_API_KEY is not set")
 
@@ -72,18 +78,8 @@ func downloadAndStoreUsage(db *gorm.DB, url string, usageType string) error {
 		return errOctopusAPIKeyMissing
 	}
 
-	response, err := downloadFromOctopus(url, apiKey)
-	if response != nil {
-		if auditErr := writeAPIResponseToDB(db, usageType, url, response); auditErr != nil {
-			return errors.Join(err, auditErr)
-		}
-	}
+	response, err := downloadFromOctopus(db, usageType, url, apiKey)
 	if err != nil {
-		if response == nil {
-			if auditErr := writeAPITransportFailureToDB(db, usageType, url, err); auditErr != nil {
-				return errors.Join(err, auditErr)
-			}
-		}
 		return err
 	}
 
@@ -198,31 +194,60 @@ func buildOctopusURLForWindow(baseURL string, periodFrom, periodTo time.Time) st
 	)
 }
 
-func downloadFromOctopus(url, apiKey string) (*octopusHTTPResponse, error) {
+// downloadFromOctopus requests url, retrying transport errors and retryable
+// statuses. It audits every response it receives, and the transport error that
+// ends the attempts, so a failed run leaves evidence of what the API returned.
+func downloadFromOctopus(db *gorm.DB, usageType, url, apiKey string) (*octopusHTTPResponse, error) {
 	fmt.Printf("Retrieving from %s\n", url)
 
 	client := &http.Client{Timeout: octopusRequestTimeout}
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
+		err = fmt.Errorf("creating request: %w", err)
+		return nil, errors.Join(err, writeAPITransportFailureToDB(db, usageType, url, err))
 	}
 	req.SetBasicAuth(apiKey, "")
 
-	var resp *http.Response
-	for attempt := 1; attempt <= octopusMaxRetries; attempt++ {
-		resp, err = client.Do(req)
+	for attempt := 1; ; attempt++ {
+		response, err := requestOctopus(client, req)
+		if response != nil {
+			if auditErr := writeAPIResponseToDB(db, usageType, url, response); auditErr != nil {
+				return nil, errors.Join(err, auditErr)
+			}
+		}
 		if err == nil {
-			break
+			return response, nil
 		}
-		if attempt == octopusMaxRetries {
-			return nil, fmt.Errorf("making request: %w", err)
+
+		retryable := response == nil || isRetryableOctopusStatus(response.statusCode)
+		if !retryable || attempt == octopusMaxRetries {
+			if response == nil {
+				return nil, errors.Join(err, writeAPITransportFailureToDB(db, usageType, url, err))
+			}
+			return nil, err
 		}
-		log.Printf("Octopus request failed on attempt %d/%d: %v", attempt, octopusMaxRetries, err)
-		time.Sleep(time.Duration(attempt) * time.Second)
+
+		delay := octopusRetryDelay(attempt, response)
+		log.Printf("Octopus request failed on attempt %d/%d, retrying in %s: %v", attempt, octopusMaxRetries, delay, err)
+		octopusSleep(delay)
+	}
+}
+
+// requestOctopus makes one attempt. It returns a response whenever the server
+// answered, alongside an error if that answer is not a usable 200.
+func requestOctopus(client *http.Client, req *http.Request) (*octopusHTTPResponse, error) {
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("making request: %w", err)
 	}
 	defer resp.Body.Close()
+
 	body, readErr := io.ReadAll(resp.Body)
-	response := &octopusHTTPResponse{statusCode: resp.StatusCode, body: body}
+	response := &octopusHTTPResponse{
+		statusCode: resp.StatusCode,
+		body:       body,
+		retryAfter: resp.Header.Get("Retry-After"),
+	}
 	if readErr != nil {
 		return response, fmt.Errorf("reading response body: %w", readErr)
 	}
@@ -232,6 +257,29 @@ func downloadFromOctopus(url, apiKey string) (*octopusHTTPResponse, error) {
 	}
 
 	return response, nil
+}
+
+func isRetryableOctopusStatus(statusCode int) bool {
+	return statusCode == http.StatusTooManyRequests || statusCode >= 500
+}
+
+func octopusRetryDelay(attempt int, response *octopusHTTPResponse) time.Duration {
+	delay := time.Duration(attempt) * time.Second
+	if response == nil {
+		return delay
+	}
+	if response.statusCode != http.StatusTooManyRequests && response.statusCode != http.StatusServiceUnavailable {
+		return delay
+	}
+	// Only the delay-seconds form is honoured; an HTTP-date falls back to the default.
+	seconds, err := strconv.Atoi(strings.TrimSpace(response.retryAfter))
+	if err != nil || seconds < 0 {
+		return delay
+	}
+	if seconds > int(octopusMaxRetryAfter/time.Second) {
+		return octopusMaxRetryAfter
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func parseOctopusData(jsonData []byte) (Response, error) {
