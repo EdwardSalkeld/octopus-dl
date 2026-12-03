@@ -1,11 +1,13 @@
 package main
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -154,7 +156,7 @@ func TestPostgresDSNOmitsEmptyValues(t *testing.T) {
 
 func TestManualRunEndpoint(t *testing.T) {
 	var calls int
-	server := httptest.NewServer(manualRunHandler(func(backfill *manualBackfillRequest) error {
+	server := httptest.NewServer(manualRunHandler(func(backfill *backfillRequest) error {
 		if backfill != nil {
 			t.Fatalf("expected daily download, got backfill %#v", backfill)
 		}
@@ -183,8 +185,8 @@ func TestManualRunEndpoint(t *testing.T) {
 }
 
 func TestManualRunEndpointBackfill(t *testing.T) {
-	var received *manualBackfillRequest
-	server := httptest.NewServer(manualRunHandler(func(backfill *manualBackfillRequest) error {
+	var received *backfillRequest
+	server := httptest.NewServer(manualRunHandler(func(backfill *backfillRequest) error {
 		received = backfill
 		return nil
 	}))
@@ -198,14 +200,16 @@ func TestManualRunEndpointBackfill(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("POST /run status=%d, want %d", response.StatusCode, http.StatusOK)
 	}
-	if received == nil || received.PeriodFrom != "2026-08-24T00:00:00Z" || received.PeriodTo != "2026-08-31T00:00:00Z" || received.UsageType != "gas" {
+	wantFrom := time.Date(2026, 8, 24, 0, 0, 0, 0, time.UTC)
+	wantTo := time.Date(2026, 8, 31, 0, 0, 0, 0, time.UTC)
+	if received == nil || !received.PeriodFrom.Equal(wantFrom) || !received.PeriodTo.Equal(wantTo) || received.UsageType != "gas" {
 		t.Fatalf("unexpected backfill request: %#v", received)
 	}
 }
 
 func TestManualRunEndpointRejectsInvalidBackfill(t *testing.T) {
 	called := false
-	server := httptest.NewServer(manualRunHandler(func(*manualBackfillRequest) error {
+	server := httptest.NewServer(manualRunHandler(func(*backfillRequest) error {
 		called = true
 		return nil
 	}))
@@ -223,7 +227,7 @@ func TestManualRunEndpointRejectsInvalidBackfill(t *testing.T) {
 
 func TestManualRunEndpointRejectsUnknownFields(t *testing.T) {
 	called := false
-	server := httptest.NewServer(manualRunHandler(func(*manualBackfillRequest) error {
+	server := httptest.NewServer(manualRunHandler(func(*backfillRequest) error {
 		called = true
 		return nil
 	}))
@@ -236,5 +240,83 @@ func TestManualRunEndpointRejectsUnknownFields(t *testing.T) {
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusBadRequest || called {
 		t.Fatalf("unexpected unknown-field response: status=%d called=%t", response.StatusCode, called)
+	}
+}
+
+func TestManualRunEndpointBackfillErrorMessages(t *testing.T) {
+	server := httptest.NewServer(manualRunHandler(func(*backfillRequest) error {
+		t.Error("run must not be called for an invalid request")
+		return nil
+	}))
+	defer server.Close()
+
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"missing bound", `{"period_from":"2026-08-24T00:00:00Z"}`, "period_from and period_to must both be provided"},
+		{"usage type alone", `{"usage_type":"gas"}`, "period_from and period_to must both be provided"},
+		{"bad from", `{"period_from":"yesterday","period_to":"2026-08-31T00:00:00Z"}`, "invalid period_from:"},
+		{"bad to", `{"period_from":"2026-08-24T00:00:00Z","period_to":"2026-08-31"}`, "invalid period_to:"},
+		{"reversed", `{"period_from":"2026-08-31T00:00:00Z","period_to":"2026-08-24T00:00:00Z"}`, "period_from must be before period_to"},
+		{"bad usage type", `{"period_from":"2026-08-24T00:00:00Z","period_to":"2026-08-31T00:00:00Z","usage_type":"water"}`, "usage_type must be electricity, gas, or both"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			response, err := http.Post(server.URL+"/run", "application/json", strings.NewReader(test.body))
+			if err != nil {
+				t.Fatalf("POST /run: %v", err)
+			}
+			defer response.Body.Close()
+			body, err := io.ReadAll(response.Body)
+			if err != nil {
+				t.Fatalf("reading response: %v", err)
+			}
+			if response.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), test.want) {
+				t.Fatalf("status=%d body=%q, want 400 containing %q", response.StatusCode, body, test.want)
+			}
+		})
+	}
+}
+
+func TestParseBackfillRequestNamesFlags(t *testing.T) {
+	tests := []struct {
+		name                string
+		from, to, usageType string
+		want                string
+	}{
+		{"missing to", "2026-04-10T00:00:00Z", "", "both", "-backfill-from and -backfill-to must both be provided"},
+		{"bad from", "2026-04-10", "2026-04-12T00:00:00Z", "both", "invalid -backfill-from:"},
+		{"bad to", "2026-04-10T00:00:00Z", "tomorrow", "both", "invalid -backfill-to:"},
+		{"reversed", "2026-04-12T00:00:00Z", "2026-04-10T00:00:00Z", "both", "-backfill-from must be before -backfill-to"},
+		{"equal", "2026-04-10T00:00:00Z", "2026-04-10T00:00:00Z", "both", "-backfill-from must be before -backfill-to"},
+		{"bad usage type", "2026-04-10T00:00:00Z", "2026-04-12T00:00:00Z", "electric", "-backfill-type must be electricity, gas, or both"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := parseBackfillRequest(test.from, test.to, test.usageType, flagBackfillFields)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("error = %v, want one containing %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestParseBackfillRequestNormalises(t *testing.T) {
+	backfill, err := parseBackfillRequest("2026-04-10T00:00:00+01:00", "2026-04-12T00:00:00Z", "Electricity", flagBackfillFields)
+	if err != nil {
+		t.Fatalf("parseBackfillRequest: %v", err)
+	}
+	if !backfill.PeriodFrom.Equal(time.Date(2026, 4, 9, 23, 0, 0, 0, time.UTC)) || backfill.UsageType != "electricity" {
+		t.Fatalf("unexpected backfill: %#v", backfill)
+	}
+
+	backfill, err = parseBackfillRequest("2026-04-10T00:00:00Z", "2026-04-12T00:00:00Z", "", jsonBackfillFields)
+	if err != nil {
+		t.Fatalf("parseBackfillRequest: %v", err)
+	}
+	if backfill.UsageType != "both" {
+		t.Fatalf("usage type = %q, want both", backfill.UsageType)
 	}
 }

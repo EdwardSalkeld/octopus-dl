@@ -28,12 +28,40 @@ type manualBackfillRequest struct {
 	UsageType  string `json:"usage_type"`
 }
 
+type backfillRequest struct {
+	PeriodFrom time.Time
+	PeriodTo   time.Time
+	UsageType  string
+}
+
+// backfillFieldNames lets the one validator name the offending input the way
+// its caller spelled it: a JSON field or a command-line flag.
+type backfillFieldNames struct {
+	from, to, usageType string
+}
+
+var (
+	jsonBackfillFields = backfillFieldNames{from: "period_from", to: "period_to", usageType: "usage_type"}
+	flagBackfillFields = backfillFieldNames{from: "-backfill-from", to: "-backfill-to", usageType: "-backfill-type"}
+)
+
 func main() {
 	backfillFrom := flag.String("backfill-from", "", "UTC start timestamp for Octopus backfill, e.g. 2026-04-10T00:00:00Z.")
 	backfillTo := flag.String("backfill-to", "", "UTC end timestamp for Octopus backfill, e.g. 2026-04-12T00:00:00Z.")
 	backfillType := flag.String("backfill-type", "both", "Octopus usage type to backfill: electricity, gas, or both.")
 	listenAddr := flag.String("listen-addr", "", "serve a manual-run HTTP endpoint at this address")
 	flag.Parse()
+
+	// Validate before connecting so a typo fails straight away rather than
+	// after the database connection and download lock.
+	var backfill *backfillRequest
+	if *backfillFrom != "" || *backfillTo != "" {
+		var err error
+		backfill, err = parseBackfillRequest(*backfillFrom, *backfillTo, *backfillType, flagBackfillFields)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
 
 	// .env is optional: the systemd unit supplies configuration via the
 	// environment, so a missing file is not fatal.
@@ -43,22 +71,22 @@ func main() {
 
 	db := initDB()
 	if *listenAddr != "" {
-		if *backfillFrom != "" || *backfillTo != "" {
+		if backfill != nil {
 			log.Fatal("-listen-addr cannot be combined with backfill options")
 		}
-		log.Fatal(serveManualRunEndpoint(*listenAddr, func(backfill *manualBackfillRequest) error {
+		log.Fatal(serveManualRunEndpoint(*listenAddr, func(backfill *backfillRequest) error {
 			return withDownloadLock(db, func(lockedDB *gorm.DB) error {
 				if backfill == nil {
 					return runDailyDownload(lockedDB)
 				}
-				return runBackfill(lockedDB, backfill.PeriodFrom, backfill.PeriodTo, backfill.UsageType)
+				return runBackfill(lockedDB, *backfill)
 			})
 		}))
 	}
 
-	if *backfillFrom != "" || *backfillTo != "" {
+	if backfill != nil {
 		if err := withDownloadLock(db, func(lockedDB *gorm.DB) error {
-			return runBackfill(lockedDB, *backfillFrom, *backfillTo, *backfillType)
+			return runBackfill(lockedDB, *backfill)
 		}); err != nil {
 			log.Fatal(err)
 		}
@@ -102,7 +130,7 @@ func runDailyDownload(db *gorm.DB) error {
 	return nil
 }
 
-func serveManualRunEndpoint(listenAddr string, run func(*manualBackfillRequest) error) error {
+func serveManualRunEndpoint(listenAddr string, run func(*backfillRequest) error) error {
 	server := &http.Server{
 		Addr:              listenAddr,
 		Handler:           manualRunHandler(run),
@@ -112,7 +140,7 @@ func serveManualRunEndpoint(listenAddr string, run func(*manualBackfillRequest) 
 	return server.ListenAndServe()
 }
 
-func manualRunHandler(run func(*manualBackfillRequest) error) http.Handler {
+func manualRunHandler(run func(*backfillRequest) error) http.Handler {
 	var running atomic.Bool
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -148,7 +176,7 @@ func manualRunHandler(run func(*manualBackfillRequest) error) http.Handler {
 	return mux
 }
 
-func decodeManualBackfillRequest(w http.ResponseWriter, r *http.Request) (*manualBackfillRequest, error) {
+func decodeManualBackfillRequest(w http.ResponseWriter, r *http.Request) (*backfillRequest, error) {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10))
 	decoder.DisallowUnknownFields()
 	var request manualBackfillRequest
@@ -165,49 +193,39 @@ func decodeManualBackfillRequest(w http.ResponseWriter, r *http.Request) (*manua
 	if request.PeriodFrom == "" && request.PeriodTo == "" && request.UsageType == "" {
 		return nil, nil
 	}
-	if request.PeriodFrom == "" || request.PeriodTo == "" {
-		return nil, errors.New("period_from and period_to must both be provided")
-	}
-
-	periodFrom, err := time.Parse(time.RFC3339, request.PeriodFrom)
-	if err != nil {
-		return nil, fmt.Errorf("invalid period_from: %w", err)
-	}
-	periodTo, err := time.Parse(time.RFC3339, request.PeriodTo)
-	if err != nil {
-		return nil, fmt.Errorf("invalid period_to: %w", err)
-	}
-	if !periodFrom.Before(periodTo) {
-		return nil, errors.New("period_from must be before period_to")
-	}
-
-	request.UsageType = strings.ToLower(request.UsageType)
-	if request.UsageType == "" {
-		request.UsageType = "both"
-	}
-	if request.UsageType != "electricity" && request.UsageType != "gas" && request.UsageType != "both" {
-		return nil, errors.New("usage_type must be electricity, gas, or both")
-	}
-	return &request, nil
+	return parseBackfillRequest(request.PeriodFrom, request.PeriodTo, request.UsageType, jsonBackfillFields)
 }
 
-func runBackfill(db *gorm.DB, backfillFrom, backfillTo, backfillType string) error {
-	if backfillFrom == "" || backfillTo == "" {
-		return errors.New("both -backfill-from and -backfill-to must be provided")
+func parseBackfillRequest(from, to, usageType string, names backfillFieldNames) (*backfillRequest, error) {
+	if from == "" || to == "" {
+		return nil, fmt.Errorf("%s and %s must both be provided", names.from, names.to)
 	}
 
-	periodFrom, err := time.Parse(time.RFC3339, backfillFrom)
+	periodFrom, err := time.Parse(time.RFC3339, from)
 	if err != nil {
-		return fmt.Errorf("invalid -backfill-from value: %w", err)
+		return nil, fmt.Errorf("invalid %s: %w", names.from, err)
 	}
-	periodTo, err := time.Parse(time.RFC3339, backfillTo)
+	periodTo, err := time.Parse(time.RFC3339, to)
 	if err != nil {
-		return fmt.Errorf("invalid -backfill-to value: %w", err)
+		return nil, fmt.Errorf("invalid %s: %w", names.to, err)
+	}
+	if !periodFrom.Before(periodTo) {
+		return nil, fmt.Errorf("%s must be before %s", names.from, names.to)
 	}
 
-	usageType := strings.ToLower(backfillType)
-	fmt.Printf("Running Octopus backfill for %s from %s to %s\n", usageType, periodFrom.Format(time.RFC3339), periodTo.Format(time.RFC3339))
-	if err := OctopusBackfillTask(db, periodFrom, periodTo, usageType); err != nil {
+	usageType = strings.ToLower(usageType)
+	if usageType == "" {
+		usageType = "both"
+	}
+	if usageType != "electricity" && usageType != "gas" && usageType != "both" {
+		return nil, fmt.Errorf("%s must be electricity, gas, or both", names.usageType)
+	}
+	return &backfillRequest{PeriodFrom: periodFrom, PeriodTo: periodTo, UsageType: usageType}, nil
+}
+
+func runBackfill(db *gorm.DB, backfill backfillRequest) error {
+	fmt.Printf("Running Octopus backfill for %s from %s to %s\n", backfill.UsageType, backfill.PeriodFrom.Format(time.RFC3339), backfill.PeriodTo.Format(time.RFC3339))
+	if err := OctopusBackfillTask(db, backfill.PeriodFrom, backfill.PeriodTo, backfill.UsageType); err != nil {
 		return fmt.Errorf("Octopus backfill failed: %w", err)
 	}
 	return nil
