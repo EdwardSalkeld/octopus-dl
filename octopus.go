@@ -63,17 +63,25 @@ type octopusHTTPResponse struct {
 	body       []byte
 }
 
+var errOctopusAPIKeyMissing = errors.New("OCTOPUS_API_KEY is not set")
+
 func downloadAndStoreUsage(db *gorm.DB, url string, usageType string) error {
-	response, err := downloadFromOctopus(url)
+	// No request is made without a key, so there is nothing to audit.
+	apiKey := os.Getenv("OCTOPUS_API_KEY")
+	if apiKey == "" {
+		return errOctopusAPIKeyMissing
+	}
+
+	response, err := downloadFromOctopus(url, apiKey)
 	if response != nil {
 		if auditErr := writeAPIResponseToDB(db, usageType, url, response); auditErr != nil {
-			return auditErr
+			return errors.Join(err, auditErr)
 		}
 	}
 	if err != nil {
 		if response == nil {
 			if auditErr := writeAPITransportFailureToDB(db, usageType, url, err); auditErr != nil {
-				return auditErr
+				return errors.Join(err, auditErr)
 			}
 		}
 		return err
@@ -190,12 +198,7 @@ func buildOctopusURLForWindow(baseURL string, periodFrom, periodTo time.Time) st
 	)
 }
 
-func downloadFromOctopus(url string) (*octopusHTTPResponse, error) {
-	apiKey := os.Getenv("OCTOPUS_API_KEY")
-	if apiKey == "" {
-		return nil, errors.New("OCTOPUS_API_KEY not set in .env file")
-	}
-
+func downloadFromOctopus(url, apiKey string) (*octopusHTTPResponse, error) {
 	fmt.Printf("Retrieving from %s\n", url)
 
 	client := &http.Client{Timeout: octopusRequestTimeout}
