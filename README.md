@@ -26,7 +26,8 @@ the process environment. A missing `.env` file is not an error.
 The meter point numbers (MPAN and MPRN) and meter serial numbers are not
 configurable. They are compiled in, as part of the URLs returned by
 `electricityBaseURL` and `gasBaseURL` in `octopus.go`. To use this for another
-household, edit those two functions and rebuild.
+household, edit those two functions and rebuild. Both fuels are fetched from
+`api.oegb-kraken.energy`, the host Octopus is moving its API to.
 
 ## Usage
 
@@ -45,8 +46,9 @@ Each run covers 14 days rather than one because Octopus can publish or correct
 readings several days late. A row that already exists is updated with the
 latest consumption, and an empty response never deletes stored readings.
 
-A failed chunk stops that run, and the next run retries the same dates. Gaps
-or corrections older than 14 days need a backfill.
+A failed chunk stops the run for that fuel, but the other fuel is still
+downloaded. The next run covers the same dates again. Gaps or corrections older
+than 14 days need a backfill.
 
 ### Backfill
 
@@ -106,10 +108,15 @@ reach.
 - **Exit status.** A one-shot run exits `0` on success and `1` if the run fails
   for any reason.
 - **Timeouts and retries.** An API request is attempted up to three times, and
-  each attempt times out after 30 seconds.
-- **Audit trail.** Every API request writes one row to `octopus_api_responses`
-  with the URL, status code and full response body. A request that never got a
-  response is recorded too, with `status_code` 0 and `transport_error` set.
+  each attempt times out after 30 seconds. Transport errors, `429` and `5xx`
+  responses are retried; any other non-200 status fails the chunk at once.
+- **Pagination.** A 48-hour chunk holds 96 half-hourly readings and each
+  request asks for a page of 500. A response that still points at a further
+  page fails the chunk instead of being stored as if it were complete.
+- **Audit trail.** Every attempt that gets a response writes one row to
+  `octopus_api_responses` with the URL, status code and response body (cut off
+  at 4MB). A request that never got a response is recorded too, with
+  `status_code` 0 and `transport_error` set.
 
 ## Database
 
@@ -137,9 +144,9 @@ CREATE TABLE IF NOT EXISTS octopus_api_responses (
 );
 ```
 
-`octopus_api_responses` gets one row per API request, holding the full response
-body: 14 rows per daily run. Nothing prunes it, so delete old rows yourself if
-its size matters.
+`octopus_api_responses` gets one row per API response, holding the response
+body: 14 rows per daily run, plus one for each retried attempt. Nothing prunes
+it, so delete old rows yourself if its size matters.
 
 The database role needs:
 
