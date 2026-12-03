@@ -223,24 +223,40 @@ func initDB() *gorm.DB {
 }
 
 func postgresDSN() string {
-	parts := []string{
-		"host=" + envDefault("DB_HOST", "localhost"),
-		"port=" + envDefault("DB_PORT", "5432"),
-		"user=" + os.Getenv("DB_USER"),
-		"dbname=" + os.Getenv("DB_NAME"),
-		"sslmode=" + envDefault("DB_SSLMODE", "disable"),
-		"TimeZone=UTC",
+	settings := []struct{ key, value string }{
+		{"host", envDefault("DB_HOST", "localhost")},
+		{"port", envDefault("DB_PORT", "5432")},
+		{"user", os.Getenv("DB_USER")},
+		{"dbname", os.Getenv("DB_NAME")},
+		{"sslmode", envDefault("DB_SSLMODE", "disable")},
+		{"password", os.Getenv("DB_PASSWORD")},
 	}
 
-	// Only include the password when set. An empty "password=" in a
-	// keyword/value DSN makes the parser consume the following key (dbname)
-	// as the password value, leaving the database name unset. Peer auth over
-	// the local socket supplies no password.
-	if password := os.Getenv("DB_PASSWORD"); password != "" {
-		parts = append(parts, "password="+password)
+	// Leave out any key with no value so the driver applies its usual
+	// default: the OS user for user, the user name for dbname, and no
+	// password, which is what peer auth over the local socket needs. Every
+	// value that is included is quoted, so a space or quote in it cannot end
+	// the value early and be read as further settings.
+	//
+	// TimeZone is the exception. GORM's Postgres driver reads it from the raw
+	// DSN with a regexp that knows nothing of quoting, so it must stay
+	// unquoted, and it goes first so that text in a configured value cannot
+	// be matched ahead of it.
+	parts := []string{"TimeZone=UTC"}
+	for _, setting := range settings {
+		if setting.value == "" {
+			continue
+		}
+		parts = append(parts, setting.key+"="+quoteDSNValue(setting.value))
 	}
 
 	return strings.Join(parts, " ")
+}
+
+var dsnValueEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+
+func quoteDSNValue(value string) string {
+	return "'" + dsnValueEscaper.Replace(value) + "'"
 }
 
 func envDefault(key, fallback string) string {

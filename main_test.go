@@ -3,22 +3,152 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
-func TestPostgresDSNOmitsEmptyPassword(t *testing.T) {
-	t.Setenv("DB_HOST", "/run/postgresql")
-	t.Setenv("DB_USER", "octopusdl")
-	t.Setenv("DB_NAME", "scheduler")
-	t.Setenv("DB_PASSWORD", "")
+func setDSNEnv(t *testing.T, env map[string]string) {
+	t.Helper()
+	for _, key := range []string{"DB_HOST", "DB_PORT", "DB_USER", "DB_NAME", "DB_PASSWORD", "DB_SSLMODE"} {
+		t.Setenv(key, env[key])
+	}
+	// Keep libpq-style fallbacks away from the developer's own environment.
+	t.Setenv("PGUSER", "fallback_user")
+	t.Setenv("PGDATABASE", "")
+	t.Setenv("PGPASSWORD", "")
+	t.Setenv("PGPASSFILE", filepath.Join(t.TempDir(), "pgpass"))
+	t.Setenv("PGSERVICEFILE", filepath.Join(t.TempDir(), "pg_service.conf"))
+}
+
+func TestPostgresDSNRoundTrips(t *testing.T) {
+	tests := []struct {
+		name         string
+		env          map[string]string
+		wantHost     string
+		wantPort     uint16
+		wantUser     string
+		wantDatabase string
+		wantPassword string
+	}{
+		{
+			name:         "plain values",
+			env:          map[string]string{"DB_HOST": "db.example", "DB_PORT": "6543", "DB_USER": "scheduler_writer", "DB_NAME": "scheduler", "DB_PASSWORD": "s3cret"},
+			wantHost:     "db.example",
+			wantPort:     6543,
+			wantUser:     "scheduler_writer",
+			wantDatabase: "scheduler",
+			wantPassword: "s3cret",
+		},
+		{
+			name:         "password with space",
+			env:          map[string]string{"DB_HOST": "db.example", "DB_USER": "octopusdl", "DB_NAME": "scheduler", "DB_PASSWORD": "two words"},
+			wantHost:     "db.example",
+			wantPort:     5432,
+			wantUser:     "octopusdl",
+			wantDatabase: "scheduler",
+			wantPassword: "two words",
+		},
+		{
+			name:         "password with single quote",
+			env:          map[string]string{"DB_HOST": "db.example", "DB_USER": "octopusdl", "DB_NAME": "scheduler", "DB_PASSWORD": "it's"},
+			wantHost:     "db.example",
+			wantPort:     5432,
+			wantUser:     "octopusdl",
+			wantDatabase: "scheduler",
+			wantPassword: "it's",
+		},
+		{
+			name:         "password with backslash",
+			env:          map[string]string{"DB_HOST": "db.example", "DB_USER": "octopusdl", "DB_NAME": "scheduler", "DB_PASSWORD": `back\slash\'`},
+			wantHost:     "db.example",
+			wantPort:     5432,
+			wantUser:     "octopusdl",
+			wantDatabase: "scheduler",
+			wantPassword: `back\slash\'`,
+		},
+		{
+			name:         "password that looks like more settings",
+			env:          map[string]string{"DB_HOST": "db.example", "DB_USER": "octopusdl", "DB_NAME": "scheduler", "DB_PASSWORD": "x sslmode=require host=evil.example"},
+			wantHost:     "db.example",
+			wantPort:     5432,
+			wantUser:     "octopusdl",
+			wantDatabase: "scheduler",
+			wantPassword: "x sslmode=require host=evil.example",
+		},
+		{
+			name:         "unset user falls back to the driver default",
+			env:          map[string]string{"DB_HOST": "db.example", "DB_NAME": "scheduler"},
+			wantHost:     "db.example",
+			wantPort:     5432,
+			wantUser:     "fallback_user",
+			wantDatabase: "scheduler",
+		},
+		{
+			name:         "values that look like a time zone setting",
+			env:          map[string]string{"DB_HOST": "db.example", "DB_USER": "octopusdl", "DB_NAME": "TimeZone=Mars", "DB_PASSWORD": "x timezone=Mars y"},
+			wantHost:     "db.example",
+			wantPort:     5432,
+			wantUser:     "octopusdl",
+			wantDatabase: "TimeZone=Mars",
+			wantPassword: "x timezone=Mars y",
+		},
+		{
+			name:         "unix socket directory host",
+			env:          map[string]string{"DB_HOST": "/run/postgresql", "DB_USER": "octopusdl", "DB_NAME": "scheduler"},
+			wantHost:     "/run/postgresql",
+			wantPort:     5432,
+			wantUser:     "octopusdl",
+			wantDatabase: "scheduler",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			setDSNEnv(t, test.env)
+
+			dsn := postgresDSN()
+			config, err := pgconn.ParseConfig(dsn)
+			if err != nil {
+				t.Fatalf("ParseConfig(%q): %v", dsn, err)
+			}
+			if config.Host != test.wantHost || config.Port != test.wantPort {
+				t.Errorf("host:port = %s:%d, want %s:%d (dsn %q)", config.Host, config.Port, test.wantHost, test.wantPort, dsn)
+			}
+			if config.User != test.wantUser {
+				t.Errorf("user = %q, want %q (dsn %q)", config.User, test.wantUser, dsn)
+			}
+			if config.Database != test.wantDatabase {
+				t.Errorf("database = %q, want %q (dsn %q)", config.Database, test.wantDatabase, dsn)
+			}
+			if config.Password != test.wantPassword {
+				t.Errorf("password = %q, want %q (dsn %q)", config.Password, test.wantPassword, dsn)
+			}
+			if config.TLSConfig != nil {
+				t.Errorf("expected sslmode=disable to leave TLS off (dsn %q)", dsn)
+			}
+			if got := config.RuntimeParams["TimeZone"]; got != "UTC" {
+				t.Errorf("TimeZone = %q, want UTC (dsn %q)", got, dsn)
+			}
+			// GORM's Postgres driver takes the first TimeZone=... it finds in
+			// the raw DSN, up to the next space, quotes and all.
+			if !strings.HasPrefix(dsn, "TimeZone=UTC ") {
+				t.Errorf("expected the DSN to start with an unquoted TimeZone=UTC, got %q", dsn)
+			}
+		})
+	}
+}
+
+func TestPostgresDSNOmitsEmptyValues(t *testing.T) {
+	setDSNEnv(t, map[string]string{"DB_HOST": "/run/postgresql"})
 
 	dsn := postgresDSN()
-	if strings.Contains(dsn, "password=") {
-		t.Errorf("expected no password field when DB_PASSWORD is empty, got %q", dsn)
-	}
-	if !strings.Contains(dsn, "dbname=scheduler") {
-		t.Errorf("expected dbname=scheduler, got %q", dsn)
+	for _, key := range []string{"user=", "dbname=", "password="} {
+		if strings.Contains(dsn, key) {
+			t.Errorf("expected no %s field when its variable is empty, got %q", key, dsn)
+		}
 	}
 }
 
@@ -106,20 +236,5 @@ func TestManualRunEndpointRejectsUnknownFields(t *testing.T) {
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusBadRequest || called {
 		t.Fatalf("unexpected unknown-field response: status=%d called=%t", response.StatusCode, called)
-	}
-}
-
-func TestPostgresDSNIncludesPasswordWhenSet(t *testing.T) {
-	t.Setenv("DB_HOST", "db.example")
-	t.Setenv("DB_USER", "scheduler_writer")
-	t.Setenv("DB_NAME", "scheduler")
-	t.Setenv("DB_PASSWORD", "s3cret")
-
-	dsn := postgresDSN()
-	if !strings.Contains(dsn, "password=s3cret") {
-		t.Errorf("expected password=s3cret, got %q", dsn)
-	}
-	if !strings.Contains(dsn, "dbname=scheduler") {
-		t.Errorf("expected dbname=scheduler, got %q", dsn)
 	}
 }
