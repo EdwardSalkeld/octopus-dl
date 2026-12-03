@@ -31,6 +31,16 @@ func reconciliationDB(t *testing.T) *gorm.DB {
 	return db
 }
 
+// stubOctopusSleep records the retry delays instead of waiting for them.
+func stubOctopusSleep(t *testing.T) *[]time.Duration {
+	t.Helper()
+	original := octopusSleep
+	t.Cleanup(func() { octopusSleep = original })
+	delays := &[]time.Duration{}
+	octopusSleep = func(delay time.Duration) { *delays = append(*delays, delay) }
+	return delays
+}
+
 func TestDailyReconciliationRecoversLateReadingsAndCorrectsExistingRows(t *testing.T) {
 	db := reconciliationDB(t)
 	t.Setenv("OCTOPUS_API_KEY", "test-key")
@@ -45,7 +55,7 @@ func TestDailyReconciliationRecoversLateReadingsAndCorrectsExistingRows(t *testi
 	requests := 0
 	http.DefaultTransport = testRoundTripper(func(request *http.Request) (*http.Response, error) {
 		requests++
-		if request.URL.Host != "api.octopus.energy" || !strings.Contains(request.URL.Path, "electricity-meter-points") {
+		if request.URL.Host != "api.oegb-kraken.energy" || !strings.Contains(request.URL.Path, "electricity-meter-points") {
 			t.Fatalf("unexpected request %s", request.URL)
 		}
 		from, err := time.Parse(time.RFC3339, request.URL.Query().Get("period_from"))
@@ -127,26 +137,39 @@ func TestDailyReconciliationRecoversLateReadingsAndCorrectsExistingRows(t *testi
 
 func TestReconciliationStopsAndAuditsFailedChunk(t *testing.T) {
 	db := reconciliationDB(t)
+	stubOctopusSleep(t)
 	t.Setenv("OCTOPUS_API_KEY", "test-key")
 	original := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = original })
-	requests := 0
-	http.DefaultTransport = testRoundTripper(func(*http.Request) (*http.Response, error) {
-		requests++
+	requestedWindows := map[string]int{}
+	http.DefaultTransport = testRoundTripper(func(request *http.Request) (*http.Response, error) {
+		requestedWindows[request.URL.Query().Get("period_from")]++
 		return &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("unavailable"))}, nil
 	})
 	if err := downloadRecentUsage(db, "electricity", time.Now()); err == nil {
 		t.Fatal("failed chunk was reported as success")
 	}
-	if requests != 1 {
-		t.Fatal("continued requesting after failure", requests)
+	// A 503 is retried, but only for the chunk that failed: later chunks are
+	// not requested from a host that is down.
+	if len(requestedWindows) != 1 {
+		t.Fatal("continued requesting later chunks after failure", requestedWindows)
 	}
-	var audit OctopusAPIResponse
-	if err := db.First(&audit).Error; err != nil {
+	for window, requests := range requestedWindows {
+		if requests != octopusMaxRetries {
+			t.Fatalf("chunk %s was requested %d times, want %d", window, requests, octopusMaxRetries)
+		}
+	}
+	var audits []OctopusAPIResponse
+	if err := db.Find(&audits).Error; err != nil {
 		t.Fatal(err)
 	}
-	if audit.StatusCode != 503 {
-		t.Fatal("failed response not audited", audit.StatusCode)
+	if len(audits) != octopusMaxRetries {
+		t.Fatalf("audited %d responses, want one per attempt (%d)", len(audits), octopusMaxRetries)
+	}
+	for _, audit := range audits {
+		if audit.StatusCode != 503 {
+			t.Fatal("failed response not audited", audit.StatusCode)
+		}
 	}
 }
 

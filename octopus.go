@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,10 +20,20 @@ import (
 const (
 	octopusRequestTimeout = 30 * time.Second
 	octopusMaxRetries     = 3
+	octopusMaxRetryAfter  = 30 * time.Second
 	octopusChunkSize      = 48 * time.Hour
 	// Revisit older dates because readings can appear after the first daily pull.
 	// Requests stay chunked; widening a single unpaginated request loses data.
 	octopusReconcileDays = 14
+	// One chunk holds 96 half-hour readings and must fit on a single page,
+	// because further pages are not followed. The API allows up to 25000.
+	octopusPageSize = 500
+	// A full page of readings is well under 100KB.
+	octopusMaxBodyBytes = 4 << 20
+	// The API key is sent to this host. Octopus is moving its REST API here
+	// from api.octopus.energy one endpoint at a time; the old host already
+	// answers 410 DOMAIN_MIGRATED for gas consumption.
+	octopusAPIHost = "https://api.oegb-kraken.energy"
 )
 
 // Response matches the overall JSON structure from the API.
@@ -58,21 +69,23 @@ type OctopusAPIResponse struct {
 type octopusHTTPResponse struct {
 	statusCode int
 	body       []byte
+	retryAfter string
 }
 
+// Replaced in tests so that retries do not really wait.
+var octopusSleep = time.Sleep
+
+var errOctopusAPIKeyMissing = errors.New("OCTOPUS_API_KEY is not set")
+
 func downloadAndStoreUsage(db *gorm.DB, url string, usageType string) error {
-	response, err := downloadFromOctopus(url)
-	if response != nil {
-		if auditErr := writeAPIResponseToDB(db, usageType, url, response); auditErr != nil {
-			return auditErr
-		}
+	// No request is made without a key, so there is nothing to audit.
+	apiKey := os.Getenv("OCTOPUS_API_KEY")
+	if apiKey == "" {
+		return errOctopusAPIKeyMissing
 	}
+
+	response, err := downloadFromOctopus(db, usageType, url, apiKey)
 	if err != nil {
-		if response == nil {
-			if auditErr := writeAPITransportFailureToDB(db, usageType, url, err); auditErr != nil {
-				return auditErr
-			}
-		}
 		return err
 	}
 
@@ -138,22 +151,36 @@ func OctopusBackfillTask(db *gorm.DB, periodFrom, periodTo time.Time, usageType 
 		runTypes = []string{"electricity", "gas"}
 	}
 
+	// The fuels are served by separate endpoints that can fail separately, so
+	// one fuel failing must not stop the other from being downloaded.
+	var failures []error
 	for _, currentType := range runTypes {
-		baseURL, err := octopusBaseURL(currentType)
-		if err != nil {
-			return err
+		if err := backfillUsageType(db, periodFrom.UTC(), periodTo.UTC(), currentType); err != nil {
+			if len(runTypes) > 1 {
+				err = fmt.Errorf("%s: %w", currentType, err)
+			}
+			failures = append(failures, err)
+		}
+	}
+
+	return errors.Join(failures...)
+}
+
+func backfillUsageType(db *gorm.DB, periodFrom, periodTo time.Time, usageType string) error {
+	baseURL, err := octopusBaseURL(usageType)
+	if err != nil {
+		return err
+	}
+
+	for windowStart := periodFrom; windowStart.Before(periodTo); windowStart = windowStart.Add(octopusChunkSize) {
+		windowEnd := windowStart.Add(octopusChunkSize)
+		if windowEnd.After(periodTo) {
+			windowEnd = periodTo
 		}
 
-		for windowStart := periodFrom.UTC(); windowStart.Before(periodTo.UTC()); windowStart = windowStart.Add(octopusChunkSize) {
-			windowEnd := windowStart.Add(octopusChunkSize)
-			if windowEnd.After(periodTo.UTC()) {
-				windowEnd = periodTo.UTC()
-			}
-
-			fmt.Printf("Backfilling %s data from %s to %s\n", currentType, windowStart.Format(time.RFC3339), windowEnd.Format(time.RFC3339))
-			if err := downloadAndStoreUsage(db, buildOctopusURLForWindow(baseURL, windowStart, windowEnd), currentType); err != nil {
-				return err
-			}
+		fmt.Printf("Backfilling %s data from %s to %s\n", usageType, windowStart.Format(time.RFC3339), windowEnd.Format(time.RFC3339))
+		if err := downloadAndStoreUsage(db, buildOctopusURLForWindow(baseURL, windowStart, windowEnd), usageType); err != nil {
+			return err
 		}
 	}
 
@@ -166,45 +193,79 @@ func buildOctopusURLForWindow(baseURL string, periodFrom, periodTo time.Time) st
 
 	layout := "2006-01-02T15:04:05Z"
 	return fmt.Sprintf(
-		"%s?period_from=%s&period_to=%s",
+		"%s?page_size=%d&period_from=%s&period_to=%s",
 		baseURL,
+		octopusPageSize,
 		periodFrom.Format(layout),
 		periodTo.Format(layout),
 	)
 }
 
-func downloadFromOctopus(url string) (*octopusHTTPResponse, error) {
-	apiKey := os.Getenv("OCTOPUS_API_KEY")
-	if apiKey == "" {
-		return nil, errors.New("OCTOPUS_API_KEY not set in .env file")
-	}
-
+// downloadFromOctopus requests url, retrying transport errors and retryable
+// statuses. It audits every response it receives, and the transport error that
+// ends the attempts, so a failed run leaves evidence of what the API returned.
+func downloadFromOctopus(db *gorm.DB, usageType, url, apiKey string) (*octopusHTTPResponse, error) {
 	fmt.Printf("Retrieving from %s\n", url)
 
 	client := &http.Client{Timeout: octopusRequestTimeout}
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
+		err = fmt.Errorf("creating request: %w", err)
+		return nil, errors.Join(err, writeAPITransportFailureToDB(db, usageType, url, err))
 	}
 	req.SetBasicAuth(apiKey, "")
 
-	var resp *http.Response
-	for attempt := 1; attempt <= octopusMaxRetries; attempt++ {
-		resp, err = client.Do(req)
+	for attempt := 1; ; attempt++ {
+		response, err := requestOctopus(client, req)
+		if response != nil {
+			if auditErr := writeAPIResponseToDB(db, usageType, url, response); auditErr != nil {
+				return nil, errors.Join(err, auditErr)
+			}
+		}
 		if err == nil {
-			break
+			return response, nil
 		}
-		if attempt == octopusMaxRetries {
-			return nil, fmt.Errorf("making request: %w", err)
+
+		retryable := response == nil || isRetryableOctopusStatus(response.statusCode)
+		if !retryable || attempt == octopusMaxRetries {
+			if response == nil {
+				return nil, errors.Join(err, writeAPITransportFailureToDB(db, usageType, url, err))
+			}
+			return nil, err
 		}
-		log.Printf("Octopus request failed on attempt %d/%d: %v", attempt, octopusMaxRetries, err)
-		time.Sleep(time.Duration(attempt) * time.Second)
+
+		delay := octopusRetryDelay(attempt, response)
+		log.Printf("Octopus request failed on attempt %d/%d, retrying in %s: %v", attempt, octopusMaxRetries, delay, err)
+		octopusSleep(delay)
+	}
+}
+
+// requestOctopus makes one attempt. It returns a response whenever the server
+// answered, alongside an error if that answer is not a usable 200.
+func requestOctopus(client *http.Client, req *http.Request) (*octopusHTTPResponse, error) {
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("making request: %w", err)
 	}
 	defer resp.Body.Close()
-	body, readErr := io.ReadAll(resp.Body)
-	response := &octopusHTTPResponse{statusCode: resp.StatusCode, body: body}
+
+	// Read one byte past the limit so an oversized body can be told apart
+	// from one that is exactly at it.
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, octopusMaxBodyBytes+1))
+	tooLarge := len(body) > octopusMaxBodyBytes
+	if tooLarge {
+		body = body[:octopusMaxBodyBytes]
+	}
+	response := &octopusHTTPResponse{
+		statusCode: resp.StatusCode,
+		body:       body,
+		retryAfter: resp.Header.Get("Retry-After"),
+	}
 	if readErr != nil {
 		return response, fmt.Errorf("reading response body: %w", readErr)
+	}
+	if tooLarge {
+		return response, fmt.Errorf("response body exceeds %d bytes (status code %d)", octopusMaxBodyBytes, resp.StatusCode)
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -214,10 +275,41 @@ func downloadFromOctopus(url string) (*octopusHTTPResponse, error) {
 	return response, nil
 }
 
+func isRetryableOctopusStatus(statusCode int) bool {
+	return statusCode == http.StatusTooManyRequests || statusCode >= 500
+}
+
+func octopusRetryDelay(attempt int, response *octopusHTTPResponse) time.Duration {
+	delay := time.Duration(attempt) * time.Second
+	if response == nil {
+		return delay
+	}
+	if response.statusCode != http.StatusTooManyRequests && response.statusCode != http.StatusServiceUnavailable {
+		return delay
+	}
+	// Only the delay-seconds form is honoured; an HTTP-date falls back to the default.
+	seconds, err := strconv.Atoi(strings.TrimSpace(response.retryAfter))
+	if err != nil || seconds < 0 {
+		return delay
+	}
+	if seconds > int(octopusMaxRetryAfter/time.Second) {
+		return octopusMaxRetryAfter
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 func parseOctopusData(jsonData []byte) (Response, error) {
 	var response Response
 	if err := json.Unmarshal(jsonData, &response); err != nil {
 		return Response{}, fmt.Errorf("parsing JSON: %w", err)
+	}
+	// An empty results array is a legitimate answer; a body without one is
+	// some other shape and must not pass as "no readings".
+	if response.Results == nil {
+		return Response{}, errors.New("Octopus response has no results")
+	}
+	if response.Next != nil {
+		return Response{}, fmt.Errorf("Octopus response is paginated (%d of %d readings on the first page); refusing to store a partial window", len(response.Results), response.Count)
 	}
 	return response, nil
 }
@@ -263,11 +355,11 @@ func writeAPIResponseToDB(db *gorm.DB, usageType, requestURL string, response *o
 }
 
 func electricityBaseURL() string {
-	return "https://api.octopus.energy/v1/electricity-meter-points/2343442199414/meters/24E6010855/consumption/"
+	return octopusAPIHost + "/v1/electricity-meter-points/2343442199414/meters/24E6010855/consumption/"
 }
 
 func gasBaseURL() string {
-	return "https://api.oegb-kraken.energy/v1/gas-meter-points/1821376409/meters/E6E17082422543/consumption/"
+	return octopusAPIHost + "/v1/gas-meter-points/1821376409/meters/E6E17082422543/consumption/"
 }
 
 func octopusBaseURL(usageType string) (string, error) {

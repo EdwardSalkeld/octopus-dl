@@ -159,13 +159,14 @@ func withDownloadLock(db *gorm.DB, run func(*gorm.DB) error) error {
 }
 
 func runDailyDownload(db *gorm.DB) error {
+	var failures []error
 	if err := OctopusElectricityTask(db); err != nil {
-		return fmt.Errorf("Octopus electricity download failed: %w", err)
+		failures = append(failures, fmt.Errorf("Octopus electricity download failed: %w", err))
 	}
 	if err := OctopusGasTask(db); err != nil {
-		return fmt.Errorf("Octopus gas download failed: %w", err)
+		failures = append(failures, fmt.Errorf("Octopus gas download failed: %w", err))
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func serveManualRunEndpoint(listenAddr string, run func(*backfillRequest) error) error {
