@@ -436,3 +436,14 @@ func TestManualRunEndpointRejectsTrailingData(t *testing.T) {
 		t.Fatalf("status=%d, want %d", response.StatusCode, http.StatusBadRequest)
 	}
 }
+
+func TestManualRunServerTimeouts(t *testing.T) {
+	server := newManualRunServer("127.0.0.1:0", func(*backfillRequest) error { return nil })
+	if server.ReadHeaderTimeout <= 0 || server.ReadTimeout <= 0 {
+		t.Errorf("expected read timeouts to be set, got header=%s read=%s", server.ReadHeaderTimeout, server.ReadTimeout)
+	}
+	// A run is synchronous and long, so a write deadline would cut it off.
+	if server.WriteTimeout != 0 {
+		t.Errorf("WriteTimeout = %s, want none", server.WriteTimeout)
+	}
+}

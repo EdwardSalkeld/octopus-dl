@@ -169,13 +169,21 @@ func runDailyDownload(db *gorm.DB) error {
 }
 
 func serveManualRunEndpoint(listenAddr string, run func(*backfillRequest) error) error {
-	server := &http.Server{
+	server := newManualRunServer(listenAddr, run)
+	log.Printf("Serving manual Octopus download endpoint on %s", listenAddr)
+	return server.ListenAndServe()
+}
+
+func newManualRunServer(listenAddr string, run func(*backfillRequest) error) *http.Server {
+	return &http.Server{
 		Addr:              listenAddr,
 		Handler:           manualRunHandler(run),
 		ReadHeaderTimeout: 5 * time.Second,
+		// Bounds a client that trickles its request body. There is
+		// deliberately no WriteTimeout: a run is synchronous and can take far
+		// longer than any sensible write deadline.
+		ReadTimeout: 15 * time.Second,
 	}
-	log.Printf("Serving manual Octopus download endpoint on %s", listenAddr)
-	return server.ListenAndServe()
 }
 
 func manualRunHandler(run func(*backfillRequest) error) http.Handler {
