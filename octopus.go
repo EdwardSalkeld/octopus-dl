@@ -30,8 +30,9 @@ const (
 	octopusPageSize = 500
 	// A full page of readings is well under 100KB.
 	octopusMaxBodyBytes = 4 << 20
-	// The API key is sent to this host. Octopus moved its REST API here from
-	// api.octopus.energy, which now answers 410 DOMAIN_MIGRATED.
+	// The API key is sent to this host. Octopus is moving its REST API here
+	// from api.octopus.energy one endpoint at a time; the old host already
+	// answers 410 DOMAIN_MIGRATED for gas consumption.
 	octopusAPIHost = "https://api.oegb-kraken.energy"
 )
 
