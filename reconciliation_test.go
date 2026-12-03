@@ -45,7 +45,7 @@ func TestDailyReconciliationRecoversLateReadingsAndCorrectsExistingRows(t *testi
 	requests := 0
 	http.DefaultTransport = testRoundTripper(func(request *http.Request) (*http.Response, error) {
 		requests++
-		if request.URL.Host != "api.octopus.energy" || !strings.Contains(request.URL.Path, "electricity-meter-points") {
+		if request.URL.Host != "api.oegb-kraken.energy" || !strings.Contains(request.URL.Path, "electricity-meter-points") {
 			t.Fatalf("unexpected request %s", request.URL)
 		}
 		from, err := time.Parse(time.RFC3339, request.URL.Query().Get("period_from"))

@@ -23,6 +23,9 @@ const (
 	// Revisit older dates because readings can appear after the first daily pull.
 	// Requests stay chunked; widening a single unpaginated request loses data.
 	octopusReconcileDays = 14
+	// The API key is sent to this host. Octopus moved its REST API here from
+	// api.octopus.energy, which now answers 410 DOMAIN_MIGRATED.
+	octopusAPIHost = "https://api.oegb-kraken.energy"
 )
 
 // Response matches the overall JSON structure from the API.
@@ -263,11 +266,11 @@ func writeAPIResponseToDB(db *gorm.DB, usageType, requestURL string, response *o
 }
 
 func electricityBaseURL() string {
-	return "https://api.octopus.energy/v1/electricity-meter-points/2343442199414/meters/24E6010855/consumption/"
+	return octopusAPIHost + "/v1/electricity-meter-points/2343442199414/meters/24E6010855/consumption/"
 }
 
 func gasBaseURL() string {
-	return "https://api.oegb-kraken.energy/v1/gas-meter-points/1821376409/meters/E6E17082422543/consumption/"
+	return octopusAPIHost + "/v1/gas-meter-points/1821376409/meters/E6E17082422543/consumption/"
 }
 
 func octopusBaseURL(usageType string) (string, error) {

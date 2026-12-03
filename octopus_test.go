@@ -1,7 +1,9 @@
 package main
 
 import (
+	"net/url"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,15 +12,36 @@ import (
 )
 
 func TestBuildOctopusURLForWindow(t *testing.T) {
-	baseURL := "https://api.octopus.energy/v1/electricity-meter-points/2343442199414/meters/24E6010855/consumption/"
+	baseURL := "https://api.oegb-kraken.energy/v1/electricity-meter-points/2343442199414/meters/24E6010855/consumption/"
 	periodFrom := time.Date(2026, time.April, 10, 0, 0, 0, 0, time.UTC)
 	periodTo := periodFrom.Add(48 * time.Hour)
 
-	url := buildOctopusURLForWindow(baseURL, periodFrom, periodTo)
+	got := buildOctopusURLForWindow(baseURL, periodFrom, periodTo)
 	expected := baseURL + "?period_from=2026-04-10T00:00:00Z&period_to=2026-04-12T00:00:00Z"
 
-	if url != expected {
-		t.Fatalf("Expected %s, got %s", expected, url)
+	if got != expected {
+		t.Fatalf("Expected %s, got %s", expected, got)
+	}
+}
+
+// The API key is sent to whatever host these URLs name, so a change of host
+// has to be made here on purpose as well.
+func TestOctopusBaseURLsUseTheKrakenHost(t *testing.T) {
+	for _, usageType := range []string{"electricity", "gas"} {
+		baseURL, err := octopusBaseURL(usageType)
+		if err != nil {
+			t.Fatalf("octopusBaseURL(%q) returned error: %v", usageType, err)
+		}
+		parsed, err := url.Parse(baseURL)
+		if err != nil {
+			t.Fatalf("parsing %s base URL: %v", usageType, err)
+		}
+		if parsed.Scheme != "https" || parsed.Host != "api.oegb-kraken.energy" {
+			t.Errorf("%s requests go to %s://%s, want https://api.oegb-kraken.energy", usageType, parsed.Scheme, parsed.Host)
+		}
+		if !strings.HasPrefix(parsed.Path, "/v1/"+usageType+"-meter-points/") {
+			t.Errorf("unexpected %s path %s", usageType, parsed.Path)
+		}
 	}
 }
 
