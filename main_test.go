@@ -395,3 +395,44 @@ func TestParseFlagsHelp(t *testing.T) {
 		}
 	}
 }
+
+func TestManualRunEndpointRejectsOversizedBody(t *testing.T) {
+	handler := manualRunHandler(func(*backfillRequest) error {
+		t.Error("run must not be called for an oversized request")
+		return nil
+	})
+
+	padding := strings.Repeat(" ", 9<<10)
+	bodies := map[string]string{
+		"oversized value":         `{"usage_type":"` + strings.Repeat("a", 9<<10) + `"}`,
+		"padding after an object": `{"period_from":"2026-08-24T00:00:00Z","period_to":"2026-08-31T00:00:00Z"}` + padding,
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			// Served in memory: over a real connection the server pauses for
+			// half a second before closing after an oversized body.
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/run", strings.NewReader(body)))
+			if response.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("status=%d, want %d", response.Code, http.StatusRequestEntityTooLarge)
+			}
+		})
+	}
+}
+
+func TestManualRunEndpointRejectsTrailingData(t *testing.T) {
+	server := httptest.NewServer(manualRunHandler(func(*backfillRequest) error {
+		t.Error("run must not be called when the body holds more than one object")
+		return nil
+	}))
+	defer server.Close()
+
+	response, err := http.Post(server.URL+"/run", "application/json", strings.NewReader(`{} {}`))
+	if err != nil {
+		t.Fatalf("POST /run: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status=%d, want %d", response.StatusCode, http.StatusBadRequest)
+	}
+}

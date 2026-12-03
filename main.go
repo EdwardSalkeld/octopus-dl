@@ -187,7 +187,12 @@ func manualRunHandler(run func(*backfillRequest) error) http.Handler {
 	mux.HandleFunc("POST /run", func(w http.ResponseWriter, r *http.Request) {
 		backfill, err := decodeManualBackfillRequest(w, r)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			status := http.StatusBadRequest
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			http.Error(w, err.Error(), status)
 			return
 		}
 
@@ -225,6 +230,10 @@ func decodeManualBackfillRequest(w http.ResponseWriter, r *http.Request) (*backf
 		return nil, fmt.Errorf("invalid JSON request: %w", err)
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return nil, fmt.Errorf("invalid JSON request: %w", err)
+		}
 		return nil, errors.New("invalid JSON request: body must contain one object")
 	}
 
