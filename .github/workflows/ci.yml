@@ -4,6 +4,18 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly, so newly published vulnerability advisories surface without a push.
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+# Only pull request runs share a group: within a group GitHub also drops a
+# queued run when a newer one arrives, which would skip pushes to main.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   go:
@@ -12,7 +24,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
+          check-latest: true
           cache: true
       - name: Verify formatting
         run: |
@@ -22,16 +35,32 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
+      - name: Verify go.mod and vendor are consistent
+        run: |
+          go mod tidy -diff
+          go mod vendor
+          # git diff --exit-code would miss untracked files in vendor/.
+          if [ -n "$(git status --porcelain -- go.mod go.sum vendor)" ]; then
+            echo "go.mod, go.sum or vendor/ is out of date; run 'go mod tidy && go mod vendor':"
+            git status --short -- go.mod go.sum vendor
+            exit 1
+          fi
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test ./...
+        run: go test -race ./...
       - name: Build
         run: go build -o octopus-dl .
+      - name: Check for known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
   docker:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # BuildKit skips stages the final image does not depend on, so the test
+      # stage only runs when it is the target.
+      - name: Run tests in the image's test stage
+        run: docker build --target test .
       - name: Build image
         run: docker build -t octopus-dl .

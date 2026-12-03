@@ -1,8 +1,6 @@
-# Stage 1: Base image with dependencies
+# Stage 1: Base image with the source; dependencies come from the committed vendor/
 FROM golang:1.27-trixie AS base
 WORKDIR /app
-COPY go.mod go.sum ./
-RUN go mod download
 COPY . .
 
 # Stage 2: Test the application

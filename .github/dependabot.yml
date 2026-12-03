@@ -4,11 +4,23 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # Without this only direct dependencies are bumped, leaving indirect
+    # modules such as pgx and x/text behind.
+    allow:
+      - dependency-type: "all"
+    groups:
+      go-modules:
+        patterns:
+          - "*"
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
 
   - package-ecosystem: "docker"
     directory: "/"
