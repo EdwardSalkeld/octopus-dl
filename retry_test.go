@@ -253,3 +253,50 @@ func TestBodyAtTheLimitIsAccepted(t *testing.T) {
 		t.Fatalf("body of exactly the limit was rejected: %v", err)
 	}
 }
+
+func TestPaginatedResponseIsNotStoredAsSuccess(t *testing.T) {
+	db := reconciliationDB(t)
+	paginated := strings.Replace(onePageBody, `"next":null`, `"next":"https://example.test/consumption/?page=2"`, 1)
+	requests, _ := scriptOctopus(t, scriptedReply{status: 200, body: paginated})
+
+	err := downloadAndStoreUsage(db, testConsumptionURL, "electricity")
+	if err == nil || !strings.Contains(err.Error(), "paginated") {
+		t.Fatalf("got %v, want a pagination error", err)
+	}
+	if *requests != 1 {
+		t.Fatalf("made %d requests, want 1", *requests)
+	}
+	var stored, audits int64
+	db.Model(&Usage{}).Count(&stored)
+	db.Model(&OctopusAPIResponse{}).Count(&audits)
+	if stored != 0 || audits != 1 {
+		t.Fatalf("stored %d readings and %d audit rows, want the page audited but not stored", stored, audits)
+	}
+}
+
+func TestBodyWithoutResultsIsAnError(t *testing.T) {
+	db := reconciliationDB(t)
+	scriptOctopus(t, scriptedReply{status: 200, body: `{"detail":"unexpected"}`})
+
+	if err := downloadAndStoreUsage(db, testConsumptionURL, "electricity"); err == nil {
+		t.Fatal("a 200 without results was reported as success")
+	}
+}
+
+func TestRequestsAskForAnExplicitPageSize(t *testing.T) {
+	db := reconciliationDB(t)
+	t.Setenv("OCTOPUS_API_KEY", "test-key")
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	http.DefaultTransport = testRoundTripper(func(request *http.Request) (*http.Response, error) {
+		if got := request.URL.Query().Get("page_size"); got != "500" {
+			t.Errorf("page_size=%q in %s, want 500", got, request.URL)
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"count":0,"next":null,"previous":null,"results":[]}`))}, nil
+	})
+	from := time.Date(2026, time.November, 1, 0, 0, 0, 0, time.UTC)
+
+	if err := OctopusBackfillTask(db, from, from.Add(48*time.Hour), "both"); err != nil {
+		t.Fatal(err)
+	}
+}

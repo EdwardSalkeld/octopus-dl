@@ -25,6 +25,9 @@ const (
 	// Revisit older dates because readings can appear after the first daily pull.
 	// Requests stay chunked; widening a single unpaginated request loses data.
 	octopusReconcileDays = 14
+	// One chunk holds 96 half-hour readings and must fit on a single page,
+	// because further pages are not followed. The API allows up to 25000.
+	octopusPageSize = 500
 	// A full page of readings is well under 100KB.
 	octopusMaxBodyBytes = 4 << 20
 	// The API key is sent to this host. Octopus moved its REST API here from
@@ -189,8 +192,9 @@ func buildOctopusURLForWindow(baseURL string, periodFrom, periodTo time.Time) st
 
 	layout := "2006-01-02T15:04:05Z"
 	return fmt.Sprintf(
-		"%s?period_from=%s&period_to=%s",
+		"%s?page_size=%d&period_from=%s&period_to=%s",
 		baseURL,
+		octopusPageSize,
 		periodFrom.Format(layout),
 		periodTo.Format(layout),
 	)
@@ -297,6 +301,14 @@ func parseOctopusData(jsonData []byte) (Response, error) {
 	var response Response
 	if err := json.Unmarshal(jsonData, &response); err != nil {
 		return Response{}, fmt.Errorf("parsing JSON: %w", err)
+	}
+	// An empty results array is a legitimate answer; a body without one is
+	// some other shape and must not pass as "no readings".
+	if response.Results == nil {
+		return Response{}, errors.New("Octopus response has no results")
+	}
+	if response.Next != nil {
+		return Response{}, fmt.Errorf("Octopus response is paginated (%d of %d readings on the first page); refusing to store a partial window", len(response.Results), response.Count)
 	}
 	return response, nil
 }
