@@ -45,22 +45,63 @@ var (
 	flagBackfillFields = backfillFieldNames{from: "-backfill-from", to: "-backfill-to", usageType: "-backfill-type"}
 )
 
-func main() {
-	backfillFrom := flag.String("backfill-from", "", "UTC start timestamp for Octopus backfill, e.g. 2026-04-10T00:00:00Z.")
-	backfillTo := flag.String("backfill-to", "", "UTC end timestamp for Octopus backfill, e.g. 2026-04-12T00:00:00Z.")
-	backfillType := flag.String("backfill-type", "both", "Octopus usage type to backfill: electricity, gas, or both.")
-	listenAddr := flag.String("listen-addr", "", "serve a manual-run HTTP endpoint at this address")
-	flag.Parse()
+type cliConfig struct {
+	listenAddr string
+	backfill   *backfillRequest
+}
 
-	// Validate before connecting so a typo fails straight away rather than
-	// after the database connection and download lock.
-	var backfill *backfillRequest
-	if *backfillFrom != "" || *backfillTo != "" {
-		var err error
-		backfill, err = parseBackfillRequest(*backfillFrom, *backfillTo, *backfillType, flagBackfillFields)
-		if err != nil {
-			log.Fatal(err)
+// parseFlags reads and validates the command line without touching the
+// environment or the database, so a mistake is reported before anything is
+// connected. Usage text for -h is written to usage.
+func parseFlags(args []string, usage io.Writer) (cliConfig, error) {
+	flags := flag.NewFlagSet("octopus-dl", flag.ContinueOnError)
+	// The caller reports errors; only -h should print the usage text.
+	flags.SetOutput(io.Discard)
+	backfillFrom := flags.String("backfill-from", "", "RFC3339 `timestamp` to start an Octopus backfill from, e.g. 2026-04-10T00:00:00Z. Requires -backfill-to.")
+	backfillTo := flags.String("backfill-to", "", "RFC3339 `timestamp` to end an Octopus backfill at, e.g. 2026-04-12T00:00:00Z. Requires -backfill-from.")
+	backfillType := flags.String("backfill-type", "both", "Octopus usage `type` to backfill: electricity, gas, or both. Requires both -backfill-from and -backfill-to.")
+	listenAddr := flags.String("listen-addr", "", "Serve a manual-run HTTP endpoint at this `address` instead of running once. The endpoint is unauthenticated, so bind it to loopback, e.g. 127.0.0.1:8790. Cannot be combined with the backfill flags.")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			flags.SetOutput(usage)
+			flags.Usage()
 		}
+		return cliConfig{}, err
+	}
+
+	// -backfill-type has a default, so only Visit can tell whether it was given.
+	backfillTypeSet := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "backfill-type" {
+			backfillTypeSet = true
+		}
+	})
+	boundsGiven := *backfillFrom != "" || *backfillTo != ""
+
+	config := cliConfig{listenAddr: *listenAddr}
+	switch {
+	case config.listenAddr != "" && (boundsGiven || backfillTypeSet):
+		return cliConfig{}, errors.New("-listen-addr cannot be combined with -backfill-from, -backfill-to or -backfill-type")
+	case boundsGiven:
+		backfill, err := parseBackfillRequest(*backfillFrom, *backfillTo, *backfillType, flagBackfillFields)
+		if err != nil {
+			return cliConfig{}, err
+		}
+		config.backfill = backfill
+	case backfillTypeSet:
+		return cliConfig{}, errors.New("-backfill-type requires both -backfill-from and -backfill-to")
+	}
+	return config, nil
+}
+
+func main() {
+	config, err := parseFlags(os.Args[1:], os.Stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "octopus-dl: %v\nRun with -h for usage.\n", err)
+		os.Exit(2)
 	}
 
 	// .env is optional: the systemd unit supplies configuration via the
@@ -70,11 +111,8 @@ func main() {
 	}
 
 	db := initDB()
-	if *listenAddr != "" {
-		if backfill != nil {
-			log.Fatal("-listen-addr cannot be combined with backfill options")
-		}
-		log.Fatal(serveManualRunEndpoint(*listenAddr, func(backfill *backfillRequest) error {
+	if config.listenAddr != "" {
+		log.Fatal(serveManualRunEndpoint(config.listenAddr, func(backfill *backfillRequest) error {
 			return withDownloadLock(db, func(lockedDB *gorm.DB) error {
 				if backfill == nil {
 					return runDailyDownload(lockedDB)
@@ -84,9 +122,9 @@ func main() {
 		}))
 	}
 
-	if backfill != nil {
+	if config.backfill != nil {
 		if err := withDownloadLock(db, func(lockedDB *gorm.DB) error {
-			return runBackfill(lockedDB, *backfill)
+			return runBackfill(lockedDB, *config.backfill)
 		}); err != nil {
 			log.Fatal(err)
 		}

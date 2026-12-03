@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -318,5 +320,78 @@ func TestParseBackfillRequestNormalises(t *testing.T) {
 	}
 	if backfill.UsageType != "both" {
 		t.Fatalf("usage type = %q, want both", backfill.UsageType)
+	}
+}
+
+func TestParseFlags(t *testing.T) {
+	config, err := parseFlags(nil, io.Discard)
+	if err != nil || config.listenAddr != "" || config.backfill != nil {
+		t.Fatalf("no arguments: config=%#v err=%v, want a plain daily run", config, err)
+	}
+
+	config, err = parseFlags([]string{"-listen-addr", "127.0.0.1:8790"}, io.Discard)
+	if err != nil || config.listenAddr != "127.0.0.1:8790" || config.backfill != nil {
+		t.Fatalf("-listen-addr: config=%#v err=%v", config, err)
+	}
+
+	config, err = parseFlags([]string{"-backfill-from", "2026-04-10T00:00:00Z", "-backfill-to", "2026-04-12T00:00:00Z"}, io.Discard)
+	if err != nil || config.backfill == nil || config.backfill.UsageType != "both" {
+		t.Fatalf("backfill without a type: config=%#v err=%v", config, err)
+	}
+
+	config, err = parseFlags([]string{"-backfill-from=2026-04-10T00:00:00Z", "-backfill-to=2026-04-12T00:00:00Z", "-backfill-type=GAS"}, io.Discard)
+	if err != nil || config.backfill == nil {
+		t.Fatalf("backfill with a type: config=%#v err=%v", config, err)
+	}
+	wantFrom := time.Date(2026, 4, 10, 0, 0, 0, 0, time.UTC)
+	wantTo := time.Date(2026, 4, 12, 0, 0, 0, 0, time.UTC)
+	if !config.backfill.PeriodFrom.Equal(wantFrom) || !config.backfill.PeriodTo.Equal(wantTo) || config.backfill.UsageType != "gas" {
+		t.Fatalf("unexpected backfill: %#v", config.backfill)
+	}
+}
+
+func TestParseFlagsRejectsInvalidCombinations(t *testing.T) {
+	const from, to = "2026-04-10T00:00:00Z", "2026-04-12T00:00:00Z"
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"type without bounds", []string{"-backfill-type", "gas"}, "-backfill-type requires both -backfill-from and -backfill-to"},
+		{"default type given without bounds", []string{"-backfill-type", "both"}, "-backfill-type requires both -backfill-from and -backfill-to"},
+		{"type with one bound", []string{"-backfill-type", "gas", "-backfill-from", from}, "-backfill-from and -backfill-to must both be provided"},
+		{"only from", []string{"-backfill-from", from}, "-backfill-from and -backfill-to must both be provided"},
+		{"only to", []string{"-backfill-to", to}, "-backfill-from and -backfill-to must both be provided"},
+		{"mistyped type", []string{"-backfill-from", from, "-backfill-to", to, "-backfill-type", "electric"}, "-backfill-type must be electricity, gas, or both"},
+		{"reversed bounds", []string{"-backfill-from", to, "-backfill-to", from}, "-backfill-from must be before -backfill-to"},
+		{"date without time", []string{"-backfill-from", "2026-04-10", "-backfill-to", to}, "invalid -backfill-from:"},
+		{"listen with bounds", []string{"-listen-addr", "127.0.0.1:8790", "-backfill-from", from, "-backfill-to", to}, "-listen-addr cannot be combined"},
+		{"listen with type", []string{"-listen-addr", "127.0.0.1:8790", "-backfill-type", "gas"}, "-listen-addr cannot be combined"},
+		{"unknown flag", []string{"-backfil-from", from}, "flag provided but not defined"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var usage strings.Builder
+			config, err := parseFlags(test.args, &usage)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("error = %v, want one containing %q (config %#v)", err, test.want, config)
+			}
+			if usage.Len() != 0 {
+				t.Errorf("expected the error to be left to the caller, got output %q", usage.String())
+			}
+		})
+	}
+}
+
+func TestParseFlagsHelp(t *testing.T) {
+	var usage strings.Builder
+	_, err := parseFlags([]string{"-h"}, &usage)
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("error = %v, want flag.ErrHelp", err)
+	}
+	for _, want := range []string{"RFC3339", "Requires both -backfill-from and -backfill-to", "unauthenticated", "127.0.0.1:8790"} {
+		if !strings.Contains(usage.String(), want) {
+			t.Errorf("usage text does not mention %q:\n%s", want, usage.String())
+		}
 	}
 }
