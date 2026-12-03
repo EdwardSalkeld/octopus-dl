@@ -1,7 +1,6 @@
 package main
 
 import (
-	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -12,7 +11,7 @@ import (
 )
 
 func TestBuildOctopusURLForWindow(t *testing.T) {
-	baseURL := "https://api.oegb-kraken.energy/v1/electricity-meter-points/2343442199414/meters/24E6010855/consumption/"
+	baseURL := "https://api.oegb-kraken.energy/v1/electricity-meter-points/1234567890123/meters/00A0000000/consumption/"
 	periodFrom := time.Date(2026, time.April, 10, 0, 0, 0, 0, time.UTC)
 	periodTo := periodFrom.Add(48 * time.Hour)
 
@@ -26,22 +25,71 @@ func TestBuildOctopusURLForWindow(t *testing.T) {
 
 // The API key is sent to whatever host these URLs name, so a change of host
 // has to be made here on purpose as well.
-func TestOctopusBaseURLsUseTheKrakenHost(t *testing.T) {
-	for _, usageType := range []string{"electricity", "gas"} {
-		baseURL, err := octopusBaseURL(usageType)
+func TestOctopusBaseURLIsBuiltFromTheMeterRow(t *testing.T) {
+	db := reconciliationDB(t)
+	want := map[string]string{
+		"electricity": "https://api.oegb-kraken.energy/v1/electricity-meter-points/1234567890123/meters/00A0000000/consumption/",
+		"gas":         "https://api.oegb-kraken.energy/v1/gas-meter-points/1234567890/meters/00G0000000/consumption/",
+	}
+	for usageType, expected := range want {
+		got, err := octopusBaseURL(db, usageType)
 		if err != nil {
 			t.Fatalf("octopusBaseURL(%q) returned error: %v", usageType, err)
 		}
-		parsed, err := url.Parse(baseURL)
-		if err != nil {
-			t.Fatalf("parsing %s base URL: %v", usageType, err)
+		if got != expected {
+			t.Errorf("%s base URL is %s, want %s", usageType, got, expected)
 		}
-		if parsed.Scheme != "https" || parsed.Host != "api.oegb-kraken.energy" {
-			t.Errorf("%s requests go to %s://%s, want https://api.oegb-kraken.energy", usageType, parsed.Scheme, parsed.Host)
-		}
-		if !strings.HasPrefix(parsed.Path, "/v1/"+usageType+"-meter-points/") {
-			t.Errorf("unexpected %s path %s", usageType, parsed.Path)
-		}
+	}
+}
+
+func TestOctopusBaseURLEscapesMeterValues(t *testing.T) {
+	db := reconciliationDB(t)
+	setMeter(t, db, "gas", " 12/34 ", "A B?c")
+
+	got, err := octopusBaseURL(db, "gas")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := "https://api.oegb-kraken.energy/v1/gas-meter-points/12%2F34/meters/A%20B%3Fc/consumption/"
+	if got != expected {
+		t.Fatalf("got %s, want %s", got, expected)
+	}
+}
+
+func TestOctopusBaseURLRejectsUnusableMeters(t *testing.T) {
+	cases := map[string]func(*testing.T, *gorm.DB){
+		"missing row": func(t *testing.T, db *gorm.DB) {
+			if err := db.Delete(&OctopusMeter{UsageType: "gas"}).Error; err != nil {
+				t.Fatal(err)
+			}
+		},
+		"missing table": func(t *testing.T, db *gorm.DB) {
+			if err := db.Migrator().DropTable(&OctopusMeter{}); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"blank meter point":   func(t *testing.T, db *gorm.DB) { setMeter(t, db, "gas", " ", "00G0000000") },
+		"blank serial number": func(t *testing.T, db *gorm.DB) { setMeter(t, db, "gas", "1234567890", "") },
+	}
+	for name, breakMeter := range cases {
+		t.Run(name, func(t *testing.T) {
+			db := reconciliationDB(t)
+			breakMeter(t, db)
+
+			got, err := octopusBaseURL(db, "gas")
+			if err == nil {
+				t.Fatalf("got URL %s, want an error", got)
+			}
+			if !strings.Contains(err.Error(), "gas") || !strings.Contains(err.Error(), "octopus_meters") {
+				t.Errorf("error should name the usage type and the table: %v", err)
+			}
+		})
+	}
+}
+
+func TestOctopusBaseURLRejectsUnknownUsageType(t *testing.T) {
+	if _, err := octopusBaseURL(reconciliationDB(t), "water"); err == nil {
+		t.Fatal("unknown usage type accepted")
 	}
 }
 

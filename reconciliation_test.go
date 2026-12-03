@@ -25,10 +25,20 @@ func reconciliationDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.AutoMigrate(&Usage{}, &OctopusAPIResponse{}); err != nil {
+	if err := db.AutoMigrate(&Usage{}, &OctopusAPIResponse{}, &OctopusMeter{}); err != nil {
 		t.Fatal(err)
 	}
+	setMeter(t, db, "electricity", "1234567890123", "00A0000000")
+	setMeter(t, db, "gas", "1234567890", "00G0000000")
 	return db
+}
+
+func setMeter(t *testing.T, db *gorm.DB, usageType, meterPoint, serialNumber string) {
+	t.Helper()
+	meter := OctopusMeter{UsageType: usageType, MeterPoint: meterPoint, SerialNumber: serialNumber}
+	if err := db.Save(&meter).Error; err != nil {
+		t.Fatal(err)
+	}
 }
 
 // stubOctopusSleep records the retry delays instead of waiting for them.

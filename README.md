@@ -23,11 +23,10 @@ the process environment. A missing `.env` file is not an error.
 | `DB_SSLMODE`      | no       | PostgreSQL SSL mode                        | `disable`   |
 | `OCTOPUS_API_KEY` | yes      | Octopus Energy API key                     |             |
 
-The meter point numbers (MPAN and MPRN) and meter serial numbers are not
-configurable. They are compiled in, as part of the URLs returned by
-`electricityBaseURL` and `gasBaseURL` in `octopus.go`. To use this for another
-household, edit those two functions and rebuild. Both fuels are fetched from
-`api.oegb-kraken.energy`, the host Octopus is moving its API to.
+The meter point numbers (MPAN and MPRN) and meter serial numbers are read from
+the `octopus_meters` table at the start of each run (see
+[Database](#database)), so changing a meter needs no rebuild. Both fuels are
+fetched from `api.oegb-kraken.energy`, the host Octopus is moving its API to.
 
 ## Usage
 
@@ -47,8 +46,10 @@ readings several days late. A row that already exists is updated with the
 latest consumption, and an empty response never deletes stored readings.
 
 A failed chunk stops the run for that fuel, but the other fuel is still
-downloaded. The next run covers the same dates again. Gaps or corrections older
-than 14 days need a backfill.
+downloaded. The same goes for a fuel with no usable row in `octopus_meters`:
+it fails before any request is made, and the other fuel carries on. The next
+run covers the same dates again. Gaps or corrections older than 14 days need a
+backfill.
 
 ### Backfill
 
@@ -121,8 +122,9 @@ reach.
 
 ## Database
 
-Both tables must already exist. The program does not create or migrate them,
-and without `octopus_api_responses` the first API request of a run fails.
+All three tables must already exist. The program does not create or migrate
+them. Without `octopus_api_responses` the first API request of a run fails, and
+without `octopus_meters` no request is made at all.
 
 ```sql
 CREATE TABLE IF NOT EXISTS usages (
@@ -143,7 +145,27 @@ CREATE TABLE IF NOT EXISTS octopus_api_responses (
   body_sha256 text NOT NULL,
   transport_error text
 );
+
+CREATE TABLE IF NOT EXISTS octopus_meters (
+  usage_type text PRIMARY KEY, -- 'electricity' or 'gas'
+  meter_point text NOT NULL,   -- MPAN for electricity, MPRN for gas
+  serial_number text NOT NULL
+);
 ```
+
+`octopus_meters` says which meter to download for each fuel. The program only
+reads it, so add one row per fuel yourself, with your own values in place of
+these placeholders:
+
+```sql
+INSERT INTO octopus_meters (usage_type, meter_point, serial_number) VALUES
+  ('electricity', '1234567890123', '00A0000000'),
+  ('gas', '1234567890', '00G0000000');
+```
+
+A fuel with no row, or with a blank value, fails with an error naming the
+table. Leave a fuel's row out only if you always run with `-backfill-type` set
+to the other fuel; the daily download reports the missing fuel as a failure.
 
 `octopus_api_responses` gets one row per API response, holding the response
 body: 14 rows per daily run, plus one for each retried attempt. Nothing prunes
@@ -155,10 +177,12 @@ The database role needs:
 GRANT SELECT, INSERT, UPDATE ON usages TO octopus_writer;
 GRANT SELECT, INSERT ON octopus_api_responses TO octopus_writer;
 GRANT USAGE ON SEQUENCE octopus_api_responses_id_seq TO octopus_writer;
+GRANT SELECT ON octopus_meters TO octopus_writer;
 ```
 
-`SELECT` is needed because the upsert reads the incoming row in its
-`ON CONFLICT ... DO UPDATE` clause and the audit insert uses `RETURNING id`.
+On the first two tables `SELECT` is needed because the upsert reads the
+incoming row in its `ON CONFLICT ... DO UPDATE` clause and the audit insert
+uses `RETURNING id`.
 
 ## Build and test
 

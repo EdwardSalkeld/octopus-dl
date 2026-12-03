@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -64,6 +65,14 @@ type OctopusAPIResponse struct {
 	Body           string    `gorm:"not null"`
 	BodySHA256     string    `gorm:"not null"`
 	TransportError *string
+}
+
+// OctopusMeter identifies the meter to download for one usage type. The
+// deployment owns these rows; the program only reads them.
+type OctopusMeter struct {
+	UsageType    string `gorm:"primaryKey"`
+	MeterPoint   string `gorm:"not null"` // MPAN for electricity, MPRN for gas
+	SerialNumber string `gorm:"not null"`
 }
 
 type octopusHTTPResponse struct {
@@ -167,7 +176,7 @@ func OctopusBackfillTask(db *gorm.DB, periodFrom, periodTo time.Time, usageType 
 }
 
 func backfillUsageType(db *gorm.DB, periodFrom, periodTo time.Time, usageType string) error {
-	baseURL, err := octopusBaseURL(usageType)
+	baseURL, err := octopusBaseURL(db, usageType)
 	if err != nil {
 		return err
 	}
@@ -354,21 +363,30 @@ func writeAPIResponseToDB(db *gorm.DB, usageType, requestURL string, response *o
 	return nil
 }
 
-func electricityBaseURL() string {
-	return octopusAPIHost + "/v1/electricity-meter-points/2343442199414/meters/24E6010855/consumption/"
-}
-
-func gasBaseURL() string {
-	return octopusAPIHost + "/v1/gas-meter-points/1821376409/meters/E6E17082422543/consumption/"
-}
-
-func octopusBaseURL(usageType string) (string, error) {
+func octopusBaseURL(db *gorm.DB, usageType string) (string, error) {
+	var pathPrefix string
 	switch usageType {
 	case "electricity":
-		return electricityBaseURL(), nil
+		pathPrefix = "/v1/electricity-meter-points/"
 	case "gas":
-		return gasBaseURL(), nil
+		pathPrefix = "/v1/gas-meter-points/"
 	default:
 		return "", fmt.Errorf("unknown usage type: %s", usageType)
 	}
+
+	// Find with a slice, because First logs a missing row as an error.
+	var meters []OctopusMeter
+	if err := db.Where("usage_type = ?", usageType).Limit(1).Find(&meters).Error; err != nil {
+		return "", fmt.Errorf("reading the %s meter from the octopus_meters table: %w", usageType, err)
+	}
+	if len(meters) == 0 {
+		return "", fmt.Errorf("no %s row in the octopus_meters table", usageType)
+	}
+	meterPoint := strings.TrimSpace(meters[0].MeterPoint)
+	serialNumber := strings.TrimSpace(meters[0].SerialNumber)
+	if meterPoint == "" || serialNumber == "" {
+		return "", fmt.Errorf("the %s row in the octopus_meters table has a blank meter_point or serial_number", usageType)
+	}
+
+	return octopusAPIHost + pathPrefix + url.PathEscape(meterPoint) + "/meters/" + url.PathEscape(serialNumber) + "/consumption/", nil
 }
