@@ -100,3 +100,39 @@ func TestDailyDownloadRunsElectricityWhenGasFails(t *testing.T) {
 		t.Fatalf("unexpected requests %v", requests)
 	}
 }
+
+func TestDailyDownloadRunsElectricityWhenGasMeterIsMissing(t *testing.T) {
+	db := reconciliationDB(t)
+	requests := failFuel(t, "")
+	if err := db.Delete(&OctopusMeter{UsageType: "gas"}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	err := runDailyDownload(db)
+	if err == nil || !strings.Contains(err.Error(), "Octopus gas download failed") || !strings.Contains(err.Error(), "octopus_meters") {
+		t.Fatalf("missing gas meter not reported: %v", err)
+	}
+	if strings.Contains(err.Error(), "electricity") {
+		t.Fatalf("electricity reported as failed: %v", err)
+	}
+	if requests["electricity"] != octopusReconcileDays/2 || requests["gas"] != 0 {
+		t.Fatalf("unexpected requests %v", requests)
+	}
+}
+
+func TestBackfillBothRunsGasWhenElectricityMeterIsMissing(t *testing.T) {
+	db := reconciliationDB(t)
+	requests := failFuel(t, "")
+	if err := db.Delete(&OctopusMeter{UsageType: "electricity"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	from := time.Date(2026, time.November, 1, 0, 0, 0, 0, time.UTC)
+
+	err := OctopusBackfillTask(db, from, from.Add(96*time.Hour), "both")
+	if err == nil || !strings.Contains(err.Error(), "electricity") || strings.Contains(err.Error(), "gas") {
+		t.Fatalf("error should name only the fuel with no meter: %v", err)
+	}
+	if requests["electricity"] != 0 || requests["gas"] != 2 {
+		t.Fatalf("unexpected requests %v", requests)
+	}
+}
